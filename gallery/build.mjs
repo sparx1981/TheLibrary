@@ -25,7 +25,11 @@ input { box-sizing: border-box; display: block; background: #192126; border: 1px
 article { display: flex; flex-direction: column; border: 1px solid #334340; border-radius: .75rem; padding: 1.2rem; background: #192126; }
 article[hidden] { display: none; }
 nav { display: flex; gap: 1rem; flex-wrap: wrap; margin-top: auto; }
-.preview { display: block; width: 100%; aspect-ratio: 16 / 10; object-fit: cover; border-radius: .45rem; margin-bottom: .9rem; background: #101417; }
+.preview-frame { aspect-ratio: 16 / 10; overflow: hidden; border-radius: .45rem; margin-bottom: .9rem; background: #101417; }
+.preview { display: block; width: 100%; height: 100%; object-fit: cover; }
+.preview[src$="playground-01.jpg"] { transform: scale(1.36); }
+.preview[src$="experiments-18.png"], .preview[src$="experiments-19.png"], .preview[src$="experiments-20.png"], .preview[src$="experiments-27.png"] { transform: scale(1.8); transform-origin: right center; }
+.preview[src$="experiments-29.png"], .preview[src$="experiments-30.png"] { transform: scale(1.8); transform-origin: left center; }
 .context { font-size: .875rem; margin: 0 0 .45rem; }
 `;
 function page(title, content) {
@@ -49,7 +53,7 @@ async function addCard({ folder, day, title, series, description = '', href, sou
     break;
   }
   if (!image) throw new Error('Missing preview for ' + href);
-  cards.push({ day, html: `<article><img class="preview" src="${image}" alt="" width="480" height="300" loading="lazy" decoding="async"><p class="context">${esc(series)}</p><h2>${esc(title)}</h2>${description ? `<p>${esc(description)}</p>` : ''}<nav aria-label="${esc(`${title}, ${series}`)}"><a href="${href}">Open demo</a><a href="${source}${folder}${sourcePath}">Source code</a></nav></article>` });
+  cards.push({ day, html: `<article><div class="preview-frame"><img class="preview" src="${image}" alt="" width="480" height="300" loading="lazy" decoding="async"></div><p class="context">${esc(series)}</p><h2>${esc(title)}</h2>${description ? `<p>${esc(description)}</p>` : ''}<nav aria-label="${esc(`${title}, ${series}`)}"><a href="${href}">Open demo</a><a href="${source}${folder}${sourcePath}">Source code</a></nav></article>` });
 }
 async function preserveNotices(from, to) {
   for (const file of await readdir(from, { withFileTypes: true })) {
