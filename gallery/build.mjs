@@ -58,15 +58,25 @@ for (const [name, title, description, type, data] of projects) {
       : process.platform === 'win32'
         ? original.replace('cwd, stdio: "inherit"', 'cwd, stdio: "inherit", shell: true')
         : original;
+    const libPath = join(from, 'scripts', 'lib.mjs');
+    const windowsLib = tillberg && process.platform === 'win32'
+      ? await readFile(libPath, 'utf8')
+      : null;
     const readmePath = join(from, 'README.md');
     const readme = await readFile(readmePath);
     try {
       if (tillberg) run('pnpm', ['install', '--frozen-lockfile'], from);
+      if (windowsLib) {
+        const portableLib = "import { fileURLToPath } from 'node:url';\n"
+          + windowsLib.replace("new URL('..', import.meta.url).pathname", "fileURLToPath(new URL('..', import.meta.url))");
+        await writeFile(libPath, portableLib);
+      }
       await writeFile(buildScript, adjusted);
       run(tillberg ? 'pnpm' : 'npm', ['run', 'build'], from);
       await cp(join(from, 'dist'), to, { recursive: true });
     } finally {
       await writeFile(buildScript, original);
+      if (windowsLib) await writeFile(libPath, windowsLib);
       await writeFile(readmePath, readme);
     }
   } else if (type === 'static') {
