@@ -11,29 +11,8 @@ const base = process.env.PAGES_BASE_PATH ?? '/TheLibrary';
 const esc = value => String(value).replace(/[&<>"']/g, char => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
 })[char]);
-const style = `
-:root { color-scheme: dark; font: 100%/1.55 system-ui, sans-serif; background: #111519; color: #e9f0ed; }
-body { margin: 0 auto; max-width: 72rem; padding: clamp(1rem, 4vw, 3rem); }
-header { border-bottom: 1px solid #334340; padding: 1rem 0 1.75rem; margin-bottom: 2rem; }
-h1 { font-size: clamp(2.8rem, 8vw, 5rem); line-height: 1; letter-spacing: -.065em; margin: .35em 0 .18em; }
-h2 { font-size: 1.3rem; line-height: 1.2; margin: .1rem 0; }
-p { color: #b5c4bf; margin: .4em 0 1em; }
-a { color: #a9efca; text-underline-offset: .18em; }
-a:focus-visible, input:focus-visible { outline: 3px solid #a9efca; outline-offset: 3px; }
-input { box-sizing: border-box; display: block; background: #192126; border: 1px solid #627a72; color: inherit; font: inherit; border-radius: .4rem; width: min(100%, 30rem); padding: .6rem .75rem; margin: .3rem 0 1.5rem; }
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: 1rem; }
-article { display: flex; flex-direction: column; border: 1px solid #334340; border-radius: .75rem; padding: 1.2rem; background: #192126; }
-article[hidden] { display: none; }
-nav { display: flex; gap: 1rem; flex-wrap: wrap; margin-top: auto; }
-.preview-frame { aspect-ratio: 16 / 10; overflow: hidden; border-radius: .45rem; margin-bottom: .9rem; background: #101417; }
-.preview { display: block; width: 100%; height: 100%; object-fit: cover; }
-.preview[src$="playground-01.jpg"] { transform: scale(1.36); }
-.preview[src$="experiments-18.png"], .preview[src$="experiments-19.png"], .preview[src$="experiments-20.png"], .preview[src$="experiments-27.png"] { transform: scale(1.8); transform-origin: right center; }
-.preview[src$="experiments-29.png"], .preview[src$="experiments-30.png"] { transform: scale(1.8); transform-origin: left center; }
-.context { font-size: .875rem; margin: 0 0 .45rem; }
-`;
 function page(title, content) {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(title)}</title><style>${style}</style></head><body>${content}</body></html>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(title)}</title><meta name="theme-color" content="#0b0b0d"><link rel="stylesheet" href="gallery.css"></head><body>${content}</body></html>`;
 }
 function run(command, args, cwd) {
   const windows = process.platform === 'win32';
@@ -53,7 +32,7 @@ async function addCard({ folder, day, title, series, description = '', href, sou
     break;
   }
   if (!image) throw new Error('Missing preview for ' + href);
-  cards.push({ day, html: `<article><div class="preview-frame"><img class="preview" src="${image}" alt="" width="480" height="300" loading="lazy" decoding="async"></div><p class="context">${esc(series)}</p><h2>${esc(title)}</h2>${description ? `<p>${esc(description)}</p>` : ''}<nav aria-label="${esc(`${title}, ${series}`)}"><a href="${href}">Open demo</a><a href="${source}${folder}${sourcePath}">Source code</a></nav></article>` });
+  cards.push({ day, html: `<article><div class="preview-frame"><img class="preview" src="${image}" alt="" width="480" height="270" loading="lazy" decoding="async"></div><h2>${esc(title)}</h2><p class="context">${esc(series)}</p>${description ? `<p class="description">${esc(description)}</p>` : ''}<nav class="card-actions" aria-label="${esc(`${title}, ${series}`)}"><a class="button button-primary" href="${href}">Open demo</a><a class="button" href="${source}${folder}${sourcePath}">Source code</a></nav></article>` });
 }
 async function preserveNotices(from, to) {
   for (const file of await readdir(from, { withFileTypes: true })) {
@@ -98,6 +77,8 @@ async function buildCollection(from, to, folder, slug) {
 await rm(site, { recursive: true, force: true });
 await mkdir(join(site, 'previews'), { recursive: true });
 await writeFile(join(site, '.nojekyll'), '');
+await cp('gallery/gallery.css', join(site, 'gallery.css'));
+await cp('gallery/fonts', join(site, 'fonts'), { recursive: true });
 const cards = [];
 for (const [folder, title, description, type, files] of projects) {
   const from = join('examples', folder);
@@ -189,9 +170,9 @@ cards.sort((a, b) => a.day - b.day);
 
 
 await writeFile(join(site, 'index.html'), page('The Library', `
-<header><a href="https://github.com/sparx1981/TheLibrary">GitHub repository</a><h1>The Library</h1>
-<p>Browse ${cards.length} Codevember 2026 demos. Some interactive sketches require WebGL 2 or WebGPU.</p></header>
-<main><label for="search">Find a demo</label><input type="search" id="search" placeholder="Search by title or series">
+<header class="site-header"><div class="header-inner"><a class="brand" href="https://www.reposhelf.co.uk/" aria-label="RepoShelf"><span class="brand-mark" aria-hidden="true">r.</span></a><a class="current-section" href="./" aria-current="page">The Library</a><a class="button repository-link" href="https://github.com/sparx1981/TheLibrary">GitHub repository</a></div></header>
+<main><div class="intro"><h1>The Library</h1><p>Browse ${cards.length} Codevember 2026 demos. Some interactive sketches require WebGL 2 or WebGPU.</p></div>
+<div class="search-field"><label for="search">Find a demo</label><input type="search" id="search" placeholder="Search by title or series"></div>
 <p id="empty" role="status" hidden>No matching demos.</p><div class="grid">${cards.map(card => card.html).join('')}</div></main>
 <script>
 const search = document.querySelector('#search');
