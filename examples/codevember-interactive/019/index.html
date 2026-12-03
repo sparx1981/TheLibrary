@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Erosion · Codevember 019</title>
+    <meta
+      name="description"
+      content="A meteor burning through a dusk sky over a mountain town, worn away by the air until it bursts above the clouds. Codevember day 19."
+    />
+    <link
+      rel="preload"
+      href="/fonts/instrument-serif.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link
+      rel="preload"
+      href="/fonts/instrument-serif-italic.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link
+      rel="preload"
+      href="/stills/019-dusk.webp"
+      as="image"
+      fetchpriority="high"
+      media="(min-aspect-ratio: 1/1)"
+    />
+    <link
+      rel="preload"
+      href="/stills/019-dusk-tall.webp"
+      as="image"
+      fetchpriority="high"
+      media="(max-aspect-ratio: 1/1)"
+    />
+    <link rel="icon" href="../favicon.svg" type="image/svg+xml" />
+    <meta name="theme-color" content="#ebe5da" />
+    <style>
+      /* PAGE */
+      /* doubled selector beats the shared sheet loaded after it */
+      :root:root {
+        --accent: #e6462e;
+      }
+      /* FIRST PAINT */
+      .still {
+        position: absolute;
+        inset: 0;
+        background: var(--bone) url("/stills/019-dusk.webp") center / cover no-repeat;
+      }
+      @media (max-aspect-ratio: 1/1) {
+        .still {
+          background-image: url("/stills/019-dusk-tall.webp");
+        }
+      }
+      [data-cv-still] .still {
+        background-image: url("/stills/019-meteor.webp");
+      }
+      .cv-figure canvas {
+        position: relative;
+        z-index: 1;
+        touch-action: none;
+        cursor: pointer;
+        opacity: 0;
+        transition: opacity 0.9s cubic-bezier(0.2, 0.7, 0.1, 1);
+      }
+      .cv-figure canvas[data-cv-shown] {
+        opacity: 1;
+      }
+      .cv-figure canvas:focus-visible {
+        outline: 1px solid var(--ink);
+        outline-offset: -8px;
+      }
+      .fig {
+        position: fixed;
+        top: 64px;
+        right: var(--gutter);
+        margin: 0;
+        color: var(--muted);
+        text-align: right;
+      }
+      .live-only {
+        visibility: hidden;
+      }
+      [data-cv-live] .live-only {
+        visibility: visible;
+      }
+      [data-cv-still] .live-only,
+      [data-cv-still] [data-cv-canvas] {
+        display: none;
+      }
+      .cv-top {
+        background: var(--bone);
+      }
+      /* TYPE OUTLINE */
+      .cv-title h1 {
+        -webkit-text-stroke: clamp(6px, 0.55vw, 9px) var(--bone); /* change title outline here */
+        paint-order: stroke fill;
+        stroke-linejoin: round;
+      }
+      /* LABELS */
+      .cv-title .mono,
+      .cv-title p span,
+      .cv-hud span,
+      .fig span {
+        padding: 2px 5px; /* change label padding here */
+        border-radius: 4px;
+        background: var(--bone);
+        color: var(--ink);
+        box-decoration-break: clone;
+        -webkit-box-decoration-break: clone;
+      }
+      .cv-title .mono {
+        width: fit-content;
+      }
+      :root .cv-title .mono {
+        margin-left: -5px;
+        color: var(--ink);
+      }
+      .cv-hud span,
+      .fig span {
+        margin-right: -5px;
+      }
+      .cv-title p {
+        line-height: 1.4;
+      }
+      .cv-title p span {
+        margin-left: -5px;
+      }
+      @media (max-width: 640px) {
+        .fig {
+          display: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="cv-top mono">
+      <a href="../">Codevember ’26</a>
+      <span>Day 19 of 30</span>
+      <nav data-cv-nav aria-label="Days"></nav>
+    </header>
+
+    <main data-cv>
+      <div class="cv-figure">
+        <canvas
+          data-cv-canvas
+          tabindex="0"
+          aria-label="A meteor, drawn like a printed manga page, streaks across a dusk sky over a mountain town, its trail splitting into burning strands as it wears away and sheds fragments, until it bursts in a fireball above the clouds. Tap or press Enter to send another."
+        ></canvas>
+        <div
+          class="still"
+          role="img"
+          aria-label="An inked dusk sky over mountains and a small town, a crescent moon and clouds in screentone"
+        ></div>
+      </div>
+
+      <p class="fig mono">
+        <span>Fig. 19</span><br /><span class="live-only" data-cv-shot>Establishing</span>
+      </p>
+
+      <section class="cv-title">
+        <span class="mono">No. 19</span>
+        <h1>Erosion<em>.</em></h1>
+        <p>
+          <span
+            ><em>Worn away by the air.</em> A falling stone burns and bursts above the clouds. Tap
+            to send another.</span
+          >
+        </p>
+      </section>
+
+      <aside class="cv-hud mono live-only">
+        <span>Tap for another</span>
+      </aside>
+    </main>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

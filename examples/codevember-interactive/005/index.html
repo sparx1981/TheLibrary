@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Moss · Codevember 005</title>
+    <meta
+      name="description"
+      content="A boulder in the dark that moss grows over, from wherever you touch it. Codevember day 5."
+    />
+    <link
+      rel="preload"
+      href="/fonts/instrument-serif.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link
+      rel="preload"
+      href="/fonts/instrument-serif-italic.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link rel="icon" href="../favicon.svg" type="image/svg+xml" />
+    <meta name="theme-color" content="#08090a" />
+    <style>
+      /* DARK */
+      /* light type on black; doubled selector wins over the shared sheet */
+      :root:root {
+        --bone: #08090a;
+        --bone-hi: #08090a;
+        --ink: #e9ebe4;
+        --muted: #989c92;
+        --rule: rgb(233 235 228 / 0.16);
+        --accent: #a9c23f;
+        color-scheme: dark;
+      }
+      html,
+      body {
+        background: #08090a;
+      }
+      body::after {
+        mix-blend-mode: screen;
+        opacity: 0.06;
+      }
+      /* TITLE */
+      /* room for the descender to clear the intro */
+      .cv-title.cv-title h1 {
+        margin-bottom: 0.2em;
+      }
+      .cv-figure canvas {
+        touch-action: none;
+        user-select: none;
+        opacity: 0;
+        transition: opacity 1.2s cubic-bezier(0.2, 0.7, 0.1, 1);
+      }
+      .cv-figure canvas[data-cv-shown] {
+        opacity: 1;
+      }
+      .cv-figure canvas:focus-visible {
+        outline: 1px solid var(--ink);
+        outline-offset: -8px;
+      }
+      .fig {
+        position: fixed;
+        top: 64px;
+        right: var(--gutter);
+        margin: 0;
+        color: var(--muted);
+        text-align: right;
+      }
+      .fig em {
+        font: italic 400 15px/1.4 var(--serif);
+        letter-spacing: 0;
+        text-transform: none;
+      }
+      .live-only {
+        visibility: hidden;
+      }
+      [data-cv-live] .live-only {
+        visibility: visible;
+      }
+      /* STILL */
+      /* pre-rendered stone, only without webgl */
+      .cv-figure canvas {
+        position: relative;
+        z-index: 1;
+      }
+      /* STILL LAYOUT */
+      /* mirrors resize() in moss.ts (cy from the bottom); cropped to 1.5r */
+      .cv-figure {
+        container-type: size;
+      }
+      .still {
+        --r: min(31cqw, 31cqh);
+        --cy: 48cqh;
+        position: absolute;
+        top: var(--cy);
+        left: 50%;
+        width: calc(var(--r) * 3);
+        aspect-ratio: 1;
+        translate: -50% -50%;
+        background: url("/stills/005-sphere.webp") center / contain no-repeat;
+      }
+      @container (aspect-ratio < 10 / 11) {
+        .still {
+          --r: min(40cqw, 26cqh);
+          --cy: 42cqh;
+        }
+      }
+      @container (aspect-ratio < 10 / 11) and (width <= 640px) {
+        .still {
+          --cy: 50cqh;
+        }
+      }
+      [data-cv]:not([data-cv-still]) .still {
+        display: none;
+      }
+      [data-cv-still] [data-cv-canvas] {
+        display: none;
+      }
+      /* COVERAGE */
+      input[type="range"] {
+        -webkit-appearance: none;
+        appearance: none;
+        display: block;
+        width: 100%;
+        height: 24px;
+        margin: 0;
+        background: none;
+        cursor: pointer;
+        touch-action: none;
+      }
+      input[type="range"]::-webkit-slider-runnable-track {
+        height: 1px;
+        background: var(--ink);
+      }
+      input[type="range"]::-moz-range-track {
+        height: 1px;
+        background: var(--ink);
+      }
+      input[type="range"]::-webkit-slider-thumb {
+        -webkit-appearance: none;
+        width: 12px;
+        height: 12px;
+        margin-top: -5.5px;
+        border-radius: 50%;
+        background: var(--ink);
+      }
+      input[type="range"]::-moz-range-thumb {
+        width: 12px;
+        height: 12px;
+        border: 0;
+        border-radius: 50%;
+        background: var(--ink);
+      }
+      input[type="range"]:focus-visible {
+        outline: 1px solid var(--ink);
+        outline-offset: 4px;
+      }
+
+      .knob {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        width: 196px;
+      }
+      .knob span {
+        color: var(--muted);
+        text-align: left;
+      }
+      .knob output {
+        font-variant-numeric: tabular-nums;
+      }
+      .knob input {
+        grid-column: 1 / -1;
+      }
+      .cv-hud dd {
+        font-variant-numeric: tabular-nums;
+        min-width: 8ch;
+      }
+      @media (max-width: 640px) {
+        .fig {
+          display: none;
+        }
+        .cv-hud {
+          gap: 8px;
+        }
+        .cv-hud dl {
+          grid-auto-flow: column;
+          grid-template-columns: none;
+          gap: 0 14px;
+        }
+        .cv-hud dt {
+          position: absolute;
+          width: 1px;
+          height: 1px;
+          overflow: hidden;
+          clip-path: inset(50%);
+        }
+        .cv-hud dd {
+          min-width: 0;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="cv-top mono">
+      <a href="../">Codevember ’26</a>
+      <span>Day 05 of 30</span>
+      <nav data-cv-nav aria-label="Days"></nav>
+    </header>
+
+    <main data-cv>
+      <div class="cv-figure">
+        <canvas
+          data-cv-canvas
+          tabindex="0"
+          aria-label="A worn boulder in the dark. Moss spreads over it along the cracks, then swells into cushions. Click or tap the stone to seed a patch, drag or use the arrow keys to turn it. Enter seeds one at random."
+        ></canvas>
+        <div
+          class="still"
+          role="img"
+          aria-label="A worn boulder half covered in cushions of moss"
+        ></div>
+      </div>
+
+      <p class="fig mono">Fig. 5<br /><em>Moss on stone</em></p>
+
+      <section class="cv-title">
+        <span class="mono">No. 05</span>
+        <h1>Moss<em>.</em></h1>
+        <p><em>Slow, then everywhere.</em> Click the stone to seed a patch, drag to turn it.</p>
+      </section>
+
+      <aside class="cv-hud mono live-only">
+        <dl>
+          <dt>Patches</dt>
+          <dd data-cv-count>0</dd>
+          <dt>Stone</dt>
+          <dd data-cv-status>Bare</dd>
+        </dl>
+        <label class="knob">
+          <span>Coverage</span><output data-cv-cover>0 %</output>
+          <input
+            type="range"
+            data-cv-scrub
+            min="0"
+            max="100"
+            step="0.1"
+            value="0"
+            aria-label="Moss coverage"
+            aria-valuetext="0 %"
+          />
+        </label>
+        <button type="button" class="cv-btn" data-cv-wipe>Scrub clean</button>
+      </aside>
+    </main>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
