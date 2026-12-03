@@ -1,0 +1,136 @@
+[
+  [
+    "Akella---Codevember-2026",
+    "Akella’s Codevember",
+    "Yuri Artiukh’s daily creative coding experiments.",
+    "built"
+  ],
+  [
+    "Ttillberg---Codevember-2026",
+    "Tillberg’s Codevember",
+    "Theo Tillberg’s daily sketches and experiments.",
+    "built"
+  ],
+  [
+    "codevember",
+    "Codevember Index",
+    "A directory of Codevember experiments.",
+    "static",
+    [
+      "index.html",
+      "styles.css",
+      "assets"
+    ]
+  ],
+  [
+    "2026-codevember-11-rust",
+    "Rust",
+    "Day 11 · Interactive sketch.",
+    "vite"
+  ],
+  [
+    "2026-codevember-12-feather",
+    "Feather",
+    "Day 12 · Interactive sketch.",
+    "vite"
+  ],
+  [
+    "2026-codevember-13-labyrinth",
+    "Labyrinth",
+    "Day 13 · Interactive sketch.",
+    "vite"
+  ],
+  [
+    "2026-codevember-15-mirage",
+    "Mirage",
+    "Day 15 · A sunset drive with three Mitsubishi Mirages.",
+    "static",
+    [
+      "index.html",
+      "assets",
+      "billboards",
+      "catalogue.json",
+      "models",
+      "setup.json",
+      "site-entry.json",
+      "sketch.json",
+      "thumbnail.jpg"
+    ]
+  ],
+  [
+    "2026-codevember-17-kelp",
+    "Kelp",
+    "Day 17 · An underwater sketch.",
+    "static",
+    [
+      "index.html",
+      "assets",
+      "catalogue.json",
+      "settings.json",
+      "site-entry.json",
+      "sketch.json",
+      "thumbnail.jpg"
+    ]
+  ],
+  [
+    "2026-codevember-18-pendulum",
+    "Pendulum",
+    "Day 18 · Interactive sketch.",
+    "vite"
+  ],
+  [
+    "2026-codevember-19-erosion",
+    "Erosion",
+    "Day 19 · Interactive sketch.",
+    "vite"
+  ],
+  [
+    "2026-codevember-21-bolt",
+    "Bolt",
+    "Day 21 · Interactive sketch.",
+    "vite"
+  ],
+  [
+    "canopy-passage",
+    "Canopy Passage",
+    "Explore a procedural jungle.",
+    "portable",
+    "Canopy Passage.html"
+  ],
+  [
+    "rain-alley",
+    "Rain Alley",
+    "Walk through a rainy Shinjuku alley in WebGL.",
+    "static",
+    [
+      "index.html"
+    ]
+  ],
+  [
+    "Unlimited-SVG",
+    "Unlimited SVG",
+    "Animated case studies from the SVG generation toolkit.",
+    "media",
+    "assets/unlimited-svg-case-studies.gif"
+  ],
+  [
+    "SnowWaterTerrain",
+    "Snow, Water & Terrain",
+    "A gallery of rendered terrain and material studies.",
+    "images",
+    "previews"
+  ],
+  [
+    "papercraft",
+    "Papercraft",
+    "Rendered paper landscapes from the Papercraft skill.",
+    "images",
+    "skills/papercraft/assets/gallery"
+  ],
+  [
+    "kathykato-codevember",
+    "Kathy Kato’s Codevember",
+    "Thirty days of creative CSS art.",
+    "sketches"
+  ]
+]
