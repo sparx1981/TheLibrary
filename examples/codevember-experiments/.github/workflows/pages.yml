@@ -1,0 +1,55 @@
+name: Deploy to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/configure-pages@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: 22/package-lock.json
+      - name: Update calendar and README
+        run: |
+          node --test scripts/update-days.test.cjs
+          node scripts/update-days.cjs
+          if ! git diff --quiet -- index.html README.md; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add index.html README.md
+            git commit -m "Update Codevember calendar"
+            git push origin HEAD:main
+          fi
+      - name: Build Day 22 (Vite) and publish the build in place of the source
+        working-directory: 22
+        run: |
+          npm ci
+          npm run build
+          cp -r dist/. .
+          rm -rf dist node_modules src package.json package-lock.json vite.config.js .gitignore
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: .
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#060611">
+  <meta name="description" content="Orbit a luminous 3D portal, send it an orb, and hear it answer. A Codevember 2026 experiment for Day 29.">
+  <title>Portal Pulse · Codevember 2026</title>
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://gregpuzzles1.github.io/codevember-2026/29/">
+  <meta property="og:site_name" content="Codevember 2026">
+  <meta property="og:title" content="Portal Pulse · Codevember 2026">
+  <meta property="og:description" content="Orbit a luminous 3D portal, send it an orb, and hear it answer. A Codevember 2026 experiment for Day 29.">
+  <meta property="og:image" content="https://gregpuzzles1.github.io/codevember-2026/29/social-preview.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="A luminous purple portal surrounded by glowing orbital rings, beside the title Portal Pulse.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Portal Pulse · Codevember 2026">
+  <meta name="twitter:description" content="Orbit a luminous 3D portal, send it an orb, and hear it answer. A Codevember 2026 experiment for Day 29.">
+  <meta name="twitter:image" content="https://gregpuzzles1.github.io/codevember-2026/29/social-preview.png">
+  <meta name="twitter:image:alt" content="A luminous purple portal surrounded by glowing orbital rings, beside the title Portal Pulse.">
+  <link rel="icon" href="./portal.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./portal.js"></script>
+</head>
+<body data-palette="nebula">
+  <main class="experience">
+    <canvas id="cosmos" aria-hidden="true"></canvas>
+    <div class="vignette" aria-hidden="true"></div>
+
+    <header class="intro">
+      <p class="edition">Codevember 2026 <span aria-hidden="true"></span> Day 29</p>
+      <h1>Portal <span>Pulse</span></h1>
+      <p class="instruction" id="instruction">Drag to look around. Tap the portal to send an orb.</p>
+    </header>
+
+    <div id="scene" class="scene" tabindex="0" role="group" aria-label="Explore the 3D portal" aria-describedby="instruction keyboard">
+      <span id="keyboard" class="sr-only">Use the arrow keys to orbit, Enter to launch an orb, and Home to reset the view.</span>
+      <p id="fallback" class="fallback" hidden>This browser couldn’t start the 3D portal.</p>
+    </div>
+
+    <div class="dock" aria-label="Portal controls" role="group">
+      <div class="palette" role="group" aria-label="Portal palette">
+        <button type="button" data-palette="nebula" aria-pressed="true"><span class="swatch nebula" aria-hidden="true"></span>Nebula</button>
+        <button type="button" data-palette="solar" aria-pressed="false"><span class="swatch solar" aria-hidden="true"></span>Solar</button>
+        <button type="button" data-palette="ember" aria-pressed="false"><span class="swatch ember" aria-hidden="true"></span>Ember</button>
+      </div>
+      <div class="actions" role="group" aria-label="Portal actions">
+        <button type="button" id="send-orb" class="send-orb">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M20.6 8c1.5 2.1-1.1 6.1-5.9 8.8S5 20 3.5 18s1.1-6.1 5.9-8.8c2-1.2 4.1-1.9 5.8-2.1"/><circle cx="18.5" cy="6.4" r="1.5" fill="currentColor" stroke="none"/></svg>Send Orb
+        </button>
+        <button type="button" id="burst">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M13.2 2.9 11.6 8l-5.1 1.6 5.1 1.7 1.6 5.1 1.7-5.1L20 9.6 14.9 8zM5.5 14v6m-3-3h6m10-3 1.5 1.5L22 17m-2-1.5L18.5 17"/></svg>Burst
+        </button>
+        <button type="button" id="sound" aria-pressed="false">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4z"/><path class="sound-off" d="m16 10 4 4m0-4-4 4"/><path class="sound-on" d="M15 9a4.5 4.5 0 0 1 0 6m3-8a7.2 7.2 0 0 1 0 10"/></svg>Sound
+        </button>
+      </div>
+    </div>
+    <div id="status" class="sr-only" role="status"></div>
+    <noscript><p class="fallback">Enable JavaScript to explore the portal.</p></noscript>
+  </main>
+</body>
+</html>
