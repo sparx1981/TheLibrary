@@ -81,6 +81,13 @@ for (const [name, title, description, type, data] of projects) {
     }
   } else if (type === 'static') {
     for (const item of data) await cp(join(from, item), join(to, item), { recursive: true });
+    if (name === 'mattdesl-codevember') {
+      const gridPath = join(to, 'static', 'grid.js');
+      const grid = await readFile(gridPath, 'utf8');
+      const localGrid = grid.replace(/https?:\/\/mattdesl\.github\.io\/codevember\/(\d+\.html)/g,
+        (url, sketch) => data.includes(sketch) ? `./${sketch}` : url);
+      await writeFile(gridPath, localGrid);
+    }
   } else if (type === 'portable') {
     await cp(join(from, data), join(to, 'index.html'));
   } else {
