@@ -23,3 +23,10 @@ Each folder contains a default-branch snapshot at the commit below. Original not
 | [2026-codevember-12-feather](examples/2026-codevember-12-feather) | [sparx1981/2026-codevember-12-feather](https://github.com/sparx1981/2026-codevember-12-feather) | main | [60f26e7dcf4b](https://github.com/sparx1981/2026-codevember-12-feather/commit/60f26e7dcf4bb94ca2aaf7ff5aa847b20fbdff6d) |
 | [2026-codevember-11-rust](examples/2026-codevember-11-rust) | [sparx1981/2026-codevember-11-rust](https://github.com/sparx1981/2026-codevember-11-rust) | main | [10caa4788cff](https://github.com/sparx1981/2026-codevember-11-rust/commit/10caa4788cff219ce08d81a057d29fab1336525c) |
 | [kathykato-codevember](examples/kathykato-codevember) | [kathykato/codevember](https://github.com/kathykato/codevember) | master | [bae81a5c0fa0](https://github.com/kathykato/codevember/commit/bae81a5c0fa099814d712ff749eae177373d3115) |
+| [mattdesl-codevember](examples/mattdesl-codevember) | [mattdesl/codevember](https://github.com/mattdesl/codevember) | gh-pages | [b6ab14ec3cb8](https://github.com/mattdesl/codevember/commit/b6ab14ec3cb827b9a95bd44107a09d4169d3ddd5) |
+
+## Build the demo gallery
+
+Use Node.js 24 and pnpm 12.8.1. Run `node gallery/build.mjs` at the repository root and serve the resulting `dist/` directory over HTTP. Set `PAGES_BASE_PATH` to an empty string before building if your server serves the gallery at its root. GitHub Actions supplies the Pages base path.
+
+The static Vite sketches save settings in browser storage. Each project folder also contains its original usage instructions.
