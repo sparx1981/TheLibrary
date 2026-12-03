@@ -81,6 +81,14 @@ for (const [name, title, description, type, data] of projects) {
     }
   } else if (type === 'static') {
     for (const item of data) await cp(join(from, item), join(to, item), { recursive: true });
+    if (name === 'codevember') {
+      const indexPath = join(to, 'index.html');
+      const index = await readFile(indexPath, 'utf8');
+      const localProjects = new Set(projects.map(([folder]) => folder));
+      const localIndex = index.replace(/href="https:\/\/larsberg\.github\.io\/(2026-codevember-[\w-]+)\/"/g,
+        (link, folder) => localProjects.has(folder) ? `href="../${folder}/"` : link);
+      await writeFile(indexPath, localIndex);
+    }
     if (name === 'mattdesl-codevember') {
       const gridPath = join(to, 'static', 'grid.js');
       const grid = await readFile(gridPath, 'utf8');
