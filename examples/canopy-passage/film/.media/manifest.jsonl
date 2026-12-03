@@ -1,0 +1,7 @@
+{"id":"video_001","type":"video","path":"assets/bend.mp4","source":"existing","description":"bend","duration":4.6,"width":1600,"height":900,"provenance":{"provider":"local","adopted":true}}
+{"id":"video_002","type":"video","path":"assets/entrance.mp4","source":"existing","description":"entrance","duration":4.9,"width":1600,"height":900,"provenance":{"provider":"local","adopted":true}}
+{"id":"video_003","type":"video","path":"assets/falls.mp4","source":"existing","description":"falls","duration":6,"width":1600,"height":900,"provenance":{"provider":"local","adopted":true}}
+{"id":"bgm_001","type":"bgm","path":"assets/field-mix.wav","source":"existing","description":"field mix","duration":30,"provenance":{"provider":"local","adopted":true}}
+{"id":"video_004","type":"video","path":"assets/gate.mp4","source":"existing","description":"gate","duration":5.2,"width":1600,"height":900,"provenance":{"provider":"local","adopted":true}}
+{"id":"video_005","type":"video","path":"assets/moon.mp4","source":"existing","description":"moon","duration":5.8,"width":1600,"height":900,"provenance":{"provider":"local","adopted":true}}
+{"id":"video_006","type":"video","path":"assets/understory.mp4","source":"existing","description":"understory","duration":3.5,"width":1600,"height":900,"provenance":{"provider":"local","adopted":true}}

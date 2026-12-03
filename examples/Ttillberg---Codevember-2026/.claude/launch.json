@@ -1,0 +1,159 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "index",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": [
+        "preview",
+        "--port",
+        "4174",
+        "--strictPort"
+      ],
+      "port": 4174
+    },
+    {
+      "name": "05",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": [
+        "-C",
+        "05",
+        "dev"
+      ],
+      "port": 5105,
+      "url": "http://localhost:5105"
+    },
+    {
+      "name": "06",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": [
+        "-C",
+        "06",
+        "dev"
+      ],
+      "port": 5106,
+      "url": "http://localhost:5106"
+    },
+    {
+      "name": "01",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": [
+        "-C",
+        "01",
+        "dev"
+      ],
+      "port": 5101,
+      "url": "http://localhost:5101"
+    },
+    {
+      "name": "02",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": [
+        "-C",
+        "02",
+        "dev"
+      ],
+      "port": 5102,
+      "url": "http://localhost:5102"
+    },
+    {
+      "name": "04",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": [
+        "-C",
+        "04",
+        "dev"
+      ],
+      "port": 5104,
+      "url": "https://localhost:5104"
+    },
+    {
+      "name": "24",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": [
+        "-C",
+        "24",
+        "dev"
+      ],
+      "port": 5124,
+      "url": "http://localhost:5124"
+    },
+    {
+      "name": "14",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": [
+        "-C",
+        "14",
+        "dev"
+      ],
+      "port": 5114,
+      "url": "https://localhost:5114"
+    },
+    {
+      "name": "16",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": [
+        "-C",
+        "16",
+        "dev"
+      ],
+      "port": 5116,
+      "url": "https://localhost:5116"
+    },
+    {
+      "name": "18",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": [
+        "-C",
+        "18",
+        "dev"
+      ],
+      "port": 5118,
+      "url": "https://localhost:5118"
+    },
+    {
+      "name": "19",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": [
+        "-C",
+        "19",
+        "dev"
+      ],
+      "port": 5119,
+      "url": "https://localhost:5119"
+    },
+    {
+      "name": "20",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": [
+        "-C",
+        "20",
+        "dev"
+      ],
+      "port": 5120,
+      "url": "http://localhost:5120"
+    },
+    {
+      "name": "28",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": [
+        "-C",
+        "28",
+        "dev"
+      ],
+      "port": 5128,
+      "url": "http://localhost:5128"
+    },
+    {
+      "name": "29",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": [
+        "-C",
+        "29",
+        "dev"
+      ],
+      "port": 5129,
+      "url": "http://localhost:5129"
+    }
+  ]
+}

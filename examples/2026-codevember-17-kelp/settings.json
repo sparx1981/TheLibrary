@@ -1,0 +1,438 @@
+{
+  "motion": {
+    "playing": true
+  },
+  "physics": {
+    "gravity": 21.4,
+    "friction": 0
+  },
+  "studio": {
+    "background": "#101b32",
+    "exposure": 1.3,
+    "shadowOpacity": 0.73
+  },
+  "bloom": {
+    "enabled": true,
+    "strength": 0.55,
+    "radius": 0,
+    "threshold": 0
+  },
+  "focus": {
+    "enabled": false,
+    "tilt": 0,
+    "band": 0.18,
+    "strength": 1.5,
+    "offset": 0
+  },
+  "audio": {
+    "instrument": "bottle",
+    "chord": "minor",
+    "breath": 0.12,
+    "buzz": 0.09,
+    "vowel": 0.32,
+    "flutter": 0.06,
+    "breathRate": 16,
+    "bend": 0.2,
+    "enabled": true,
+    "volume": 0.98,
+    "tempo": 96,
+    "voices": [
+      {
+        "level": 0.6,
+        "gate": 0.88,
+        "attack": 0.065,
+        "decay": 0.19,
+        "sustain": 0.68,
+        "release": 0.26,
+        "lowpass": 1250,
+        "resonance": 0.7,
+        "highpass": 20,
+        "fm": 0,
+        "harmonicity": 2,
+        "drive": 0,
+        "pan": 0.35,
+        "reverb": 0.07,
+        "roomSize": 0.6,
+        "delay": 0,
+        "delayTime": 0.75,
+        "delayFeedback": 0.25,
+        "enabled": true,
+        "sound": "sine",
+        "note": 77,
+        "rhythm": "x",
+        "modulations": {
+          "lowpass": {
+            "enabled": false,
+            "corner": 0,
+            "heightMin": 0,
+            "heightMax": 4,
+            "min": 120,
+            "max": 4800
+          },
+          "resonance": {
+            "enabled": false,
+            "corner": 1,
+            "heightMin": 0,
+            "heightMax": 4,
+            "min": 0.4,
+            "max": 6
+          },
+          "highpass": {
+            "enabled": false,
+            "corner": 2,
+            "heightMin": 0,
+            "heightMax": 4,
+            "min": 15,
+            "max": 180
+          },
+          "fm": {
+            "enabled": false,
+            "corner": 3,
+            "heightMin": 0,
+            "heightMax": 4,
+            "min": 0.1,
+            "max": 5
+          },
+          "harmonicity": {
+            "enabled": false,
+            "corner": 4,
+            "heightMin": 0,
+            "heightMax": 4,
+            "min": 0.5,
+            "max": 4
+          },
+          "drive": {
+            "enabled": false,
+            "corner": 5,
+            "heightMin": 0,
+            "heightMax": 4,
+            "min": 0.02,
+            "max": 1.5
+          },
+          "delay": {
+            "enabled": false,
+            "corner": 6,
+            "heightMin": 0,
+            "heightMax": 4,
+            "min": 0.02,
+            "max": 0.65
+          },
+          "reverb": {
+            "enabled": false,
+            "corner": 7,
+            "heightMin": 0,
+            "heightMax": 4,
+            "min": 0.03,
+            "max": 0.8
+          },
+          "pan": {
+            "enabled": false,
+            "corner": 8,
+            "heightMin": 0,
+            "heightMax": 4,
+            "min": 0.2,
+            "max": 0.8
+          }
+        }
+      },
+      {
+        "level": 0.16,
+        "gate": 0.88,
+        "attack": 0.095,
+        "decay": 0.19,
+        "sustain": 0.68,
+        "release": 0.32,
+        "lowpass": 730,
+        "resonance": 0.7,
+        "highpass": 20,
+        "fm": 0,
+        "harmonicity": 2,
+        "drive": 0,
+        "pan": 0.65,
+        "reverb": 0.07,
+        "roomSize": 0.6,
+        "delay": 0,
+        "delayTime": 0.75,
+        "delayFeedback": 0.25,
+        "enabled": true,
+        "sound": "triangle",
+        "note": 43,
+        "rhythm": "x",
+        "modulations": {
+          "lowpass": {
+            "enabled": false,
+            "corner": 15,
+            "heightMin": 0,
+            "heightMax": 4,
+            "min": 120,
+            "max": 4800
+          },
+          "resonance": {
+            "enabled": false,
+            "corner": 14,
+            "heightMin": 0,
+            "heightMax": 4,
+            "min": 0.4,
+            "max": 6
+          },
+          "highpass": {
+            "enabled": false,
+            "corner": 13,
+            "heightMin": 0,
+            "heightMax": 4,
+            "min": 15,
+            "max": 180
+          },
+          "fm": {
+            "enabled": false,
+            "corner": 12,
+            "heightMin": 0,
+            "heightMax": 4,
+            "min": 0.1,
+            "max": 5
+          },
+          "harmonicity": {
+            "enabled": false,
+            "corner": 11,
+            "heightMin": 0,
+            "heightMax": 4,
+            "min": 0.5,
+            "max": 4
+          },
+          "drive": {
+            "enabled": false,
+            "corner": 10,
+            "heightMin": 0,
+            "heightMax": 4,
+            "min": 0.02,
+            "max": 1.5
+          },
+          "delay": {
+            "enabled": false,
+            "corner": 9,
+            "heightMin": 0,
+            "heightMax": 4,
+            "min": 0.02,
+            "max": 0.65
+          },
+          "reverb": {
+            "enabled": false,
+            "corner": 8,
+            "heightMin": 0,
+            "heightMax": 4,
+            "min": 0.03,
+            "max": 0.8
+          },
+          "pan": {
+            "enabled": false,
+            "corner": 7,
+            "heightMin": 0,
+            "heightMax": 4,
+            "min": 0.2,
+            "max": 0.8
+          }
+        }
+      }
+    ]
+  },
+  "response": {
+    "keyPullReduction": 80,
+    "drumPush": 1.48,
+    "bassPull": 4,
+    "bassSwirl": 0,
+    "bassAttack": 0.04,
+    "bassRelease": 0.32,
+    "riffsPerChange": 1,
+    "riffDepth": 1,
+    "morphTime": 0.35,
+    "cutHue": 1,
+    "wireHue": 1,
+    "keyRelease": 0.17,
+    "peakBrightness": 50,
+    "brightnessThreshold": 7,
+    "brightnessRange": 5,
+    "brightnessAttack": 0.18,
+    "brightnessRelease": 0.55
+  },
+  "visibility": {
+    "fps": false
+  },
+  "camera": {
+    "yaw": 137.0738896781,
+    "elevation": 15.4936015924,
+    "distance": 4.6374453258,
+    "offsetX": 0,
+    "offsetY": 0,
+    "offsetZ": 0
+  },
+  "version": 5,
+  "sketch": "17-kelp",
+  "lighting": {
+    "spotlight": {
+      "enabled": false,
+      "color": "#ffffff",
+      "intensity": 88960,
+      "offsetX": -30,
+      "height": 80,
+      "offsetZ": 50,
+      "angle": 50,
+      "penumbra": 0.56,
+      "castShadow": true,
+      "softness": 6.6,
+      "shadowBias": -0.00041,
+      "normalBias": 0.026
+    },
+    "directional": {
+      "enabled": true,
+      "color": "#fff1de",
+      "intensity": 7.37,
+      "offsetX": -4,
+      "height": 7,
+      "offsetZ": 5,
+      "castShadow": true,
+      "softness": 10,
+      "shadowBias": 0,
+      "normalBias": 0.004
+    },
+    "fill": {
+      "enabled": false,
+      "color": "#d4e3ee",
+      "intensity": 0.64,
+      "offsetX": 5,
+      "height": 4,
+      "offsetZ": -3,
+      "castShadow": false,
+      "softness": 6,
+      "shadowBias": 0,
+      "normalBias": 0.002
+    },
+    "hemisphere": {
+      "enabled": false,
+      "skyColor": "#e0e8ef",
+      "groundColor": "#a0978b",
+      "intensity": 1.48,
+      "yaw": 0,
+      "tilt": 0
+    },
+    "environment": {
+      "enabled": true,
+      "intensity": 0.38,
+      "rotation": -104,
+      "blur": 0.04,
+      "backgroundColor": "#101915",
+      "keyColor": "#46392c",
+      "stripColor": "#58452c",
+      "fillColor": "#937345",
+      "rimColor": "#7e9067",
+      "accentColor": "#809282",
+      "bounceColor": "#d8c58f",
+      "backColor": "#fff0c4"
+    },
+    "occlusion": {
+      "enabled": true,
+      "intensity": 0.99,
+      "radius": 1.41,
+      "aoOnly": false
+    }
+  },
+  "materials": {
+    "panels": {
+      "metalness": 0.26,
+      "roughness": 0.8,
+      "emissiveIntensity": 0,
+      "envMapIntensity": 1,
+      "color": "#ffffff",
+      "emissive": "#ffffff",
+      "wireframe": false,
+      "flatShading": false,
+      "opacity": 1,
+      "depthWrite": true
+    },
+    "section": {
+      "cut": "#ff06bc",
+      "wire": "#00bfd1",
+      "scaleX": 1,
+      "scaleY": 1,
+      "scaleZ": 1
+    }
+  },
+  "paletteLibrary": {
+    "approved": [
+      "woodland",
+      "copper-blue",
+      "glacier",
+      "solar",
+      "orchid",
+      "citrus",
+      "ember",
+      "ink",
+      "pearl",
+      "sketchbook-006ba6-0496ff-ffbc42-d81159-8f2d56",
+      "sketchbook-011627-f71735-41ead4-fdfffc-ff9f1c",
+      "sketchbook-6ccff6-001011-757780-fffffc-98ce00",
+      "sketchbook-0a2463-3e92cc-fffaff-d8315b-1e1b18",
+      "sketchbook-373f51-008dd5-dfbbb1-f56476-e43f6f",
+      "sketchbook-0c0f0a-ff206e-fbff12-41ead4-ffffff",
+      "sketchbook-003049-d62828-f77f00-fcbf49-eae2b7",
+      "sketchbook-004777-a30000-ff7700-efd28d-00afb5",
+      "sketchbook-011627-ff0022-41ead4-fdfffc-b91372",
+      "sketchbook-011638-364156-cdcdcd-dff8eb-214e34",
+      "sketchbook-012438-9a7415-fff9f9-ddffff-cedd77",
+      "sketchbook-03256c-2541b2-1768ac-06bee1-ffffff",
+      "sketchbook-042a2b-5eb1bf-54f2f2-fcfcfc-f4e04d",
+      "sketchbook-080708-3772ff-df2935-fdca40-e6e8e6",
+      "sketchbook-0b3954-bfd7ea-ff6663-e0ff4f-fefffe",
+      "sketchbook-1446a0-db3069-f5d547-ebebd3-3c3c3b",
+      "sketchbook-1a535c-4ecdc4-f7fff7-ff6b6b-ffe66d",
+      "sketchbook-1c3144-d00000-ffba08-a2aebb-3f88c5",
+      "sketchbook-1f271b-19647e-28afb0-f4d35e-ee964b",
+      "sketchbook-23ce6b-272d2d-f6f8ff-a846a0-50514f",
+      "sketchbook-256eff-46237a-3ddc97-fcfcfc-ff495c",
+      "sketchbook-26547c-ef476f-ffd166-06d6a0-fcfcfc",
+      "sketchbook-26547c-ef476f-ffd166-06d6a0-fffcf9",
+      "sketchbook-320e3b-e56399-7f96ff-a6cfd5-dbfcff",
+      "sketchbook-333333-48e5c2-fcfaf9-f3d3bd-5e5e5e",
+      "sketchbook-340068-ff6978-fffcf9-b1ede8-6d435a",
+      "sketchbook-363537-0cce6b-dced31-ef2d56-ed7d3a",
+      "sketchbook-41d3bd-fffff2-791e94-de6449-407899",
+      "sketchbook-51e5ff-440381-ec368d-ffa5a5-ffd6c0",
+      "sketchbook-540d6e-ee4266-ffd23f-3bceac-0ead69",
+      "sketchbook-540d6e-ee4266-ffd23f-f3fcf0-1f271b",
+      "sketchbook-541388-d90368-f1e9da-2e294e-ffd400",
+      "sketchbook-565554-2e86ab-f6f5ae-f5f749-f24236",
+      "sketchbook-5dfdcb-7cc6fe-f4faff-8789c0-08090a",
+      "sketchbook-6699cc-fff275-ff8c42-ff3c38-a23e48",
+      "sketchbook-cea892-ffe74c-ff5964-ffffff-35a7ff",
+      "sketchbook-db2763-b0db43-12eaea-bce7fd-c492b1",
+      "sketchbook-db5461-ffd9ce-593c8f-8ef9f3-171738",
+      "sketchbook-eac435-345995-e40066-03cea4-fb4d3d",
+      "sketchbook-ed254e-f9dc5c-f4fffd-011936-465362",
+      "sketchbook-edae49-d1495b-00798c-30638e-003d5b",
+      "sketchbook-ee6352-08b2e3-efe9f4-57a773-484d6d",
+      "sketchbook-ef476f-ffd166-06d6a0-118ab2-073b4c",
+      "sketchbook-ef798a-f7a9a8-7d82b8-613f75-e5c3d1",
+      "sketchbook-efefef-04dbac-3454d1-383838-d1345b",
+      "sketchbook-f08700-f49f0a-efca08-00a6a6-bbdef0",
+      "sketchbook-f0a202-f18805-d95d39-0e1428-7b9e89",
+      "sketchbook-f46036-2e294e-1b998b-e71d36-c5d86d",
+      "sketchbook-f4f1de-e07a5f-3d405b-81b29a-f2cc8f",
+      "sketchbook-f6e8ea-ef626c-22181c-312f2f-84dccf",
+      "sketchbook-f6f7eb-e94f37-393e41-3f88c5-44bba4",
+      "sketchbook-f8ffe5-06d6a0-1b9aaa-ef476f-ffc43d",
+      "sketchbook-f9dbbd-ffa5ab-da627d-a53860-450920",
+      "sketchbook-fbfef9-191923-0e79b2-bf1363-f39237",
+      "sketchbook-fcfc62-feffea-c9c9c9-a3a3a3-424242",
+      "sketchbook-fcfcfc-f7567c-fffae3-99e1d9-5d576b",
+      "sketchbook-ff1053-6c6ea0-66c7f4-c1cad6-ffffff",
+      "sketchbook-ff5e5b-d8d8d8-ffffea-00cecb-ffed66",
+      "sketchbook-ff6666-ccff66-5d2e8c-2ec4b6-f1e8b8",
+      "sketchbook-ff6700-ebebeb-c0c0c0-3a6ea5-004e98",
+      "sketchbook-ff934f-c2e812-91f5ad-ffffff-bfcbc2",
+      "sketchbook-ffa400-009ffd-2a2a72-232528-eaf6ff",
+      "sketchbook-fffd98-b9e3c6-59c9a5-d81e5b-23395b"
+    ],
+    "rejected": [],
+    "generated": []
+  },
+  "paletteId": "woodland"
+}

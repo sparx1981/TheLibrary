@@ -1,0 +1,40 @@
+<!doctype html><meta charset="utf-8"><title>Procedural location recordings</title>
+<script type="module">
+import {createSoundField} from '/src/sound/field.js';
+import {pathX,terrainY,trailWidth} from '/src/world/trail.js';
+const rate=32000,length=13,gap=.40;
+const perches=[[8,-1,1.22],[37,1,.91],[87,1,1.09]].map(([s,side,h])=>{
+  const x=pathX(s)+side*(trailWidth(s)+.44);return {x,y:terrainY(x,-s)+h,z:-s};
+});
+async function take(at){
+  const context=new OfflineAudioContext(2,Math.round(length*rate),rate);
+  const field=createSoundField(context,context.destination,{birds:()=>perches,impact:{x:1.4,y:-.48,z:-109.37}});
+  let distance=0,lastStep=0;
+  for(let t=.025;t<length;t+=.09){
+    const speed=t>.75&&t<12.15&&at<85?1.54:0;
+    distance+=speed*.09;
+    const s=at+distance,x=pathX(s),z=-s;
+    const state={s,x,y:terrainY(x,z)+1.58,z,heading:-Math.atan2(pathX(s+4)-pathX(s-1),5),speed,night:location.hash==='#night'?1:0};
+    field.schedule(t,Math.min(t+.09,length),state);
+    if(Math.floor(distance/.8)>lastStep){field.step(t,state);lastStep=Math.floor(distance/.8);}
+  }
+  field.fade(0,length-.16);
+  const buffer=await context.startRendering();field.dispose();return buffer;
+}
+const forest=await take(3.5),water=await take(94.6);
+const frames=forest.length+water.length+Math.round(gap*rate),wv=new ArrayBuffer(44+frames*4),out=new DataView(wv);
+function ascii(index,s){for(let i=0;i<s.length;i++)out.setUint8(index+i,s.charCodeAt(i));}
+ascii(0,'RIFF');out.setUint32(4,wv.byteLength-8,true);ascii(8,'WAVE');ascii(12,'fmt ');
+out.setUint32(16,16,true);out.setUint16(20,1,true);out.setUint16(22,2,true);out.setUint32(24,rate,true);
+out.setUint32(28,rate*4,true);out.setUint16(32,4,true);out.setUint16(34,16,true);ascii(36,'data');out.setUint32(40,frames*4,true);
+for(const [buffer,start] of [[forest,0],[water,forest.length+Math.round(gap*rate)]]){
+  for(let channel=0;channel<2;channel++){
+    const data=buffer.getChannelData(channel);
+    for(let i=0;i<data.length;i++){if(!Number.isFinite(data[i]))throw Error('Non-finite sample at '+i);
+      out.setInt16(44+4*(start+i)+2*channel,Math.round(Math.max(-1,Math.min(1,data[i]))*32767),true);}
+  }
+}
+const reader=new FileReader();
+reader.onload=()=>{window.reviewAudio=reader.result.slice(reader.result.indexOf(',')+1);document.documentElement.dataset.ready='true';};
+reader.readAsDataURL(new Blob([wv],{type:'audio/wav'}));
+</script>

@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "id": "2026-codevember-17-kelp",
+  "title": "Kelp",
+  "created": "2026-11-19",
+  "date": "2026-11-19",
+  "datePrecision": "day",
+  "author": "Lars Berg",
+  "entry": "./",
+  "description": "Wet kelp, shell fragments and beach plastic gather and scatter to a looping synth score inside a glowing cutting box.",
+  "protocol": "sketch-player:v1",
+  "capabilities": [
+    "play",
+    "pause",
+    "reset",
+    "get-setup",
+    "setup",
+    "save-setup",
+    "load-setup"
+  ],
+  "sound": "gesture-required",
+  "audio": "gesture-required",
+  "tags": [
+    "codevember",
+    "kelp",
+    "physics",
+    "synth",
+    "threejs",
+    "strudel"
+  ],
+  "madeWith": [
+    "threejs",
+    "box3d",
+    "strudel",
+    "web-audio"
+  ],
+  "embed": {
+    "src": "./?embed=1",
+    "allow": [
+      "autoplay",
+      "fullscreen"
+    ],
+    "resize": "container",
+    "controls": [
+      "play",
+      "pause",
+      "reset",
+      "get-setup",
+      "setup",
+      "save-setup",
+      "load-setup"
+    ],
+    "protocol": "sketch-player:v1",
+    "parentOriginParameter": "parentOrigin"
+  },
+  "thumbnail": {
+    "src": "./thumbnail.jpg",
+    "width": 1280,
+    "height": 720,
+    "alt": "Wet kelp and shell fragments intersect a glowing magenta box traced by cyan wireframes."
+  },
+  "repository": "https://github.com/larsberg/2026-codevember-17-kelp",
+  "url": "https://larsberg.github.io/2026-codevember-17-kelp/"
+}

@@ -1,0 +1,30 @@
+{
+  "id": "2026-codevember-17-kelp",
+  "title": "Kelp",
+  "slug": "2026-codevember-17-kelp",
+  "aliases": [],
+  "hidden": true,
+  "date": "2026-11-19",
+  "datePrecision": "day",
+  "thumbnail": {
+    "src": "https://larsberg.github.io/2026-codevember-17-kelp/thumbnail.jpg",
+    "width": 1280,
+    "height": 720,
+    "alt": "Wet kelp and shell fragments intersect a glowing magenta box traced by cyan wireframes."
+  },
+  "runtimeUrl": "https://larsberg.github.io/2026-codevember-17-kelp/?embed=1",
+  "standaloneUrl": "https://larsberg.github.io/2026-codevember-17-kelp/",
+  "iframeAllow": "autoplay; fullscreen",
+  "madeWith": [
+    "threejs",
+    "box3d",
+    "strudel",
+    "web-audio"
+  ],
+  "sidebarPattern": "waves",
+  "sidebarTone": "dark",
+  "sidebar": {
+    "textColor": "#ffffff",
+    "backgroundColor": "#000000af"
+  }
+}

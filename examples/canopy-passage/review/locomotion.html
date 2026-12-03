@@ -1,0 +1,55 @@
+<!doctype html><meta charset="utf-8"><canvas style="width:480px;height:300px"></canvas>
+<script type="module">
+import * as THREE from 'three';
+import {createWalker} from '/src/walk.js';
+import {buildTerrain} from '/src/world/terrain.js';
+import {buildRuins} from '/src/world/ruins.js';
+import {pathX} from '/src/world/trail.js';
+const canvas=document.querySelector('canvas'),scene=new THREE.Scene(),camera=new THREE.PerspectiveCamera(61,1.6,.055,180);
+buildTerrain(scene);const ruins=buildRuins(scene),walker=createWalker(camera,canvas,new URLSearchParams());
+walker.setNavigation(ruins);
+const failures=[],check=(condition,what)=>{if(!condition)failures.push(what);};
+const key=(code,down)=>document.dispatchEvent(new KeyboardEvent(down?'keydown':'keyup',{code,bubbles:true,cancelable:true}));
+const run=(seconds,dt,visit)=>{for(let i=0;i<Math.round(seconds/dt);i++){const p=walker.update(dt);visit?.(p);}};
+let steps=0,lowest=1e3,maxRise=0,previous=ruins.floorAt(0,0),stone=0;
+key('KeyW',true);
+run(64,1/45,p=>{
+  if(p.step)steps++;
+  const x=pathX(p.s)+p.offset,floor=ruins.floorAt(x,-p.s);
+  lowest=Math.min(lowest,camera.position.y-floor);maxRise=Math.max(maxRise,Math.abs(floor-previous));previous=floor;
+  if(ruins.isStoneAt(x,-p.s))stone++;
+  check(Math.abs(p.offset)<=ruins.halfWidthAt(p.s)-.279,'left the tread');
+});
+key('KeyW',false);check(walker.pose.s===96,'did not reach the pool');check(steps>115&&steps<150,'step cadence');
+check(lowest>1.34&&maxRise<.23&&stone>50,'footing across ruins');
+const arrivalPitch=camera.rotation.x;check(arrivalPitch>.30,'falls above keyboard sightline');
+key('PageDown',true);run(.42,1/60);key('PageDown',false);check(camera.rotation.x<arrivalPitch-.25,'keyboard pitch');
+key('KeyS',true);run(36,1/30);key('KeyS',false);run(.8,1/30);const narrowS=walker.pose.s;
+key('KeyD',true);run(4,1/30);key('KeyD',false);run(.8,1/30);
+check(narrowS>21&&narrowS<38&&Math.abs(walker.pose.offset-(ruins.halfWidthAt(walker.pose.s)-.28))<.012,'narrow trail lateral stop');
+key('KeyA',true);run(4,1/30);key('KeyA',false);check(walker.pose.offset<-.7,'left lateral movement');
+key('KeyS',true);run(22,1/30);key('KeyS',false);check(walker.pose.s===0,'return to start');
+const touch=(target,type,id,x,y)=>{
+  const event=new PointerEvent(type,{pointerId:id,pointerType:'touch',button:0,clientX:x,clientY:y,bubbles:true});
+  target.dispatchEvent(event);
+};
+// Synthetic pointer ids cannot claim native capture. Exercise the identical
+// app handlers with capture's transport stubbed only for these synthetic ids.
+canvas.setPointerCapture=()=>{};
+touch(canvas,'pointerdown',5,55,180);touch(window,'pointermove',5,55,93);
+touch(canvas,'pointerdown',6,330,130);touch(window,'pointermove',6,350,98);
+run(2,1/60);
+check(walker.pose.s>2&&camera.rotation.x>.05,'simultaneous touch walk and look');
+touch(window,'pointerup',5,55,93);touch(window,'pointerup',6,350,98);
+window.dispatchEvent(new Event('blur'));run(1,1/60);check(walker.pose.speed<.002,'blur stop');
+const yaw=camera.rotation.y,oldPitch=camera.rotation.x;
+canvas.requestPointerLock=()=>Promise.reject(new Error('Pointer lock unavailable'));
+canvas.dispatchEvent(new PointerEvent('pointerdown',{pointerType:'mouse',button:0,bubbles:true}));
+window.dispatchEvent(new PointerEvent('pointermove',{pointerType:'mouse',movementX:60,movementY:-40,bubbles:true}));
+window.dispatchEvent(new PointerEvent('pointerup',{pointerType:'mouse',button:0,bubbles:true}));
+run(.1,1/60);
+check(Math.abs(camera.rotation.y-yaw)>.10&&camera.rotation.x>oldPitch+.06,'mouse drag without native pointer lock');
+window.walkReport={passed:!failures.length,failures:[...new Set(failures)],steps,maxRise:+maxRise.toFixed(3),
+  minimumEyeHeight:+lowest.toFixed(3),arrivalPitch:+arrivalPitch.toFixed(3),narrowDistance:+narrowS.toFixed(2)};
+document.documentElement.dataset.ready='true';
+</script>

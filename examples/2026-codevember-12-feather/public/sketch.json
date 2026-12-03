@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "id": "2026-codevember-12-feather",
+  "title": "Feather",
+  "created": "2026-11-17",
+  "date": "2026-11-17",
+  "datePrecision": "day",
+  "author": "Lars Berg",
+  "entry": "./",
+  "description": "Generative blobby creatures grow brilliant contact-separated plumage and pose before a folding mirror.",
+  "protocol": "sketch-player:v1",
+  "capabilities": [
+    "play",
+    "pause",
+    "reset",
+    "get-setup",
+    "setup",
+    "save-setup",
+    "load-setup"
+  ],
+  "sound": "gesture-required",
+  "audio": "gesture-required",
+  "tags": [
+    "codevember",
+    "threejs",
+    "physics",
+    "strudel",
+    "feathers",
+    "generative"
+  ],
+  "madeWith": [
+    "threejs",
+    "box3d",
+    "strudel",
+    "web-audio"
+  ],
+  "embed": {
+    "src": "./?embed=1",
+    "allow": [
+      "autoplay",
+      "fullscreen"
+    ],
+    "resize": "container",
+    "controls": [
+      "play",
+      "pause",
+      "reset",
+      "get-setup",
+      "setup",
+      "save-setup",
+      "load-setup"
+    ],
+    "protocol": "sketch-player:v1",
+    "parentOriginParameter": "parentOrigin"
+  },
+  "thumbnail": {
+    "src": "./thumbnail.jpg",
+    "width": 1600,
+    "height": 900,
+    "alt": "A generative feathered creature before a folding mirror."
+  },
+  "repository": "https://github.com/larsberg/2026-codevember-12-feather",
+  "url": "https://larsberg.github.io/2026-codevember-12-feather/"
+}

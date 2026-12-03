@@ -1,0 +1,180 @@
+// Va, pensiero — Giuseppe Verdi, Nabucco, Act III
+// Wordless arrangement from the Ricordi vocal score, plate 42312, pp. 192–201.
+// https://commons.wikimedia.org/wiki/File:Verdi_Nabucco_-_vocal_score_-_III_4_Chorus_of_Hebrew_Slaves_-_Va_pensiero.pdf
+// One cycle per bar, four quarter notes. Start the transport at cycle zero.
+setcpm(54 / 4)
+
+const playNotes = (text) => note(mini(text))
+const beats = (...groups) => groups.join(' ')
+const group = (...items) => '[' + beats(...items) + ']'
+const twice = (a, b) => beats(a, b, a, b)
+const chord = (...notes) => '[' + notes.join(',') + ']'
+const silenceBar = playNotes('~')
+const restBars = (n) => Array(n).fill(silenceBar)
+
+const keys = (notes, level, gate = .88) => playNotes(notes)
+  .s('triangle').gain(level).clip(gate).attack(.008).release(.085).pan(.59)
+const strings = (notes, level, gate = .94) => playNotes(notes)
+  .s('sawtooth').lpf(1050).gain(level).clip(gate).attack(.025).release(.10).pan(.36)
+const shape = (pattern, from, to) => pattern.withHap(h => h.withValue(v => ({
+  ...v, gain: v.gain * (from + (to - from) * h.whole.begin.cyclePos())
+})))
+
+// Opening gestures, tremolos, and the little chromatic turn before the general pause.
+const grace = '[g#3 a#3 b#3 c#4@7]'
+const deepGrace = '[g#2 a#2 b#2 c#3@7]'
+const call = beats(grace, '~', grace, grace)
+const deepCall = beats(deepGrace, '~', deepGrace, deepGrace)
+const response = (n) => {
+  const first = chord('g#4','c#5','e#5','g#5')
+  const second = chord('a4','c#5','f#5','a5')
+  return beats(first + '*' + n, group(first, '~'), second + '*' + n, group(second, '~'))
+}
+const turn = '[~ [b#3 c#4@3] [b#3 c#4@3]]'
+const bassResponse = beats(deepGrace, turn, 'c#3', turn)
+const tremolo = (top) => beats(group(top,'f#5') + '*4', group(top,'f#5') + '*4', top, '~')
+const octaves = (notes) => stack(strings(notes,.30), playNotes(notes).transpose(12).s('triangle').gain(.21).clip(.8))
+const intro = [
+  stack(keys(call,.53), strings(deepCall,.31)),
+  stack(keys(response(3),.32,.54), strings(bassResponse,.32)),
+  stack(keys(call,.61), strings(deepCall,.36)),
+  stack(keys(response(6),.34,.55), strings(bassResponse,.39)),
+  stack(keys('[c#6 d6]*4 [c#6 b#5 c#6] d6 [c#6 ~]',.52), strings('c#3 ~ ~ ~',.35)),
+  stack(keys(tremolo('[a5,c#6,f#6]'),.38), octaves('[f#2 a2 c#3] [f#3 c#3 a2] f#2 ~')),
+  stack(keys(tremolo('[a5,d6,f#6]'),.40), octaves('[d2 f#2 a2] [d3 a2 f#2] d2 ~')),
+  stack(keys(tremolo('[a5,d#6,f#6]'),.37), octaves('[b#1 d#2 f#2] [a2 f#2 d#2] b#1 ~')),
+  stack(shape(keys('[c#5 b#4]*12',.38),.46,1), strings('[c#3,f#3,a#3]',.24)),
+  stack(shape(keys('[c#5 b#4 c#5 d#5 e#5 f#5] [g#5 f##5 g#5 f#5 e#5 d#5] [b#4 c#5 e#5 d#5 a#4 c#5] [b4 g#4 d#4 f#4 e#4 g#4]',.38),1,.46),
+    strings('[c#3,e#3,g#3]',.22)),
+  silenceBar
+]
+
+// Each string is one printed measure. Groups retain the dotted pickups and triplets.
+const pickup = '~@3 [a#4@3 g#4]'
+const wings = 'f#4 [c#4@2 ~ c#5] c#5 [a#4@3 f#4]'
+const homeland = 'f#4 [c#4@3 c#5] c#5 [a#4@3 f#4]'
+const landing = '[f#4 e#4 g#4] b4 ~ [c#4@3 c#4]'
+const hills = 'c#4 [f#4@3 a#4] [a#4@3 g#4] [a#4@3 g#4]'
+const fragrant = '[c#4 f#4 a#4] [c#5 b4 g#4] f#4 [e#4 a#4 g#4]'
+const virtue = '[f#4 ~] [a#4@3 a#4] a#4 [a#4@3 a#4]'
+const suffer = 'd#5@2 [d#5 c#5 b4] [a#4 b4 g#4]'
+
+// The full chorus opens out at “Arpa d’or”. The bass has its own rhythm and register.
+const dominant = '[g#4,c#5,e#5]'
+const home = '[c#4,f#4,a#4]'
+const fifth = '[c#4,e#4,g#4]'
+const hushChord = '[b#3,d#4,f#4]'
+const repeatText = (a, b) => beats(a, group(a+'@3',a), b, group(b+'@3',b))
+const harps = beats(dominant, group(dominant+'@3',dominant), dominant,
+  group(dominant,'[g#4,b#4,d#5]','[f#4,a#4,c#5]'))
+const prophets = beats('[g#4,b#4]', group('[f#4,a#4]','[g#4,b#4]','[a#4,c#5]'),
+  '[e#4,g#4]', group('~', fifth, fifth))
+const muteHarp = twice(group(hushChord,'~'), group(hushChord+'@2','~',hushChord))
+const timesPast = beats(group(hushChord,'~'),group(hushChord+'@2','~',hushChord),group(hushChord,'~'),
+  group(hushChord,'[f#4,a#4]','[e#4,g#4]'))
+const solyma = repeatText('[c#4,e#4,b4]', '[c#4,f#4,a4]')
+const bassAccent = repeatText('c#3','c#3')
+const bassMurmur = twice('[g#2 ~]','[g#2@2 ~ g#2]')
+
+const sing = (notes, level, bass, gate = .97) => {
+  const top = playNotes(notes)
+  const bottom = bass ? playNotes(bass) : top.transpose(-12)
+  return stack(
+    top.s('triangle').gain(level).attack(.045).clip(gate).release(.13).vib(4.9).vibmod(.10).pan(.55),
+    bottom.s('sawtooth').lpf(960).gain(level * .53).attack(.065).clip(gate).release(.15).vib(4.6).vibmod(.11).pan(.40)
+  )
+}
+const singing = [
+  // 12–20 · Va, pensiero ... l’aure dolci del suolo natal
+  sing(pickup,.54), sing(wings,.65), sing(landing,.62), sing(hills,.69),
+  sing('f#4 e#4 ~ [a#4@3 g#4]',.60), sing(homeland,.67), sing(landing,.61),
+  sing(fragrant,.73), sing('f#4@2 ~ [a#4@3 a#4]',.63),
+  // 21–28 · Del Giordano ... oh membranza sì cara e fatal
+  sing('g#4 [b#4 a#4 g#4] f#4 [a#4 g#4 f#4]',.69),
+  sing('[e#4@3 f#4] g#4 ~ [a#4@3 b#4]',.72),
+  sing('c#5 [b#4@3 a#4] [a#4 g#4 g4] [a#4 g#4 g4]',.79),
+  sing('[e#4@3 d#4] c#4@2 [a#4@3 g#4]',.71),
+  sing(homeland,.74), sing(landing,.66), sing(fragrant,.77), sing('f#4@2 ~ [c#5@3 c#5]',.73),
+  // 29–36 · Arpa d’or ... ci favella del tempo che fu
+  sing(harps,.88,bassAccent,.88), sing(prophets,.70,'g#2@2 c#3 [~ c#3 c#3]'),
+  sing(muteHarp,.40,bassMurmur,.80), sing(beats(home,fifth,'~','[g#4@3 g#4]'),.59,'c#3 c#3 ~ [g#3@3 g#3]'),
+  sing(harps,.92,bassAccent,.88), sing(prophets,.71,'g#2@2 c#3 [~ c#3 c#3]'),
+  sing(timesPast,.43,bassMurmur,.82), sing('[c#4,e#4]@2 ~ [c#4@3 c#4]',.49,'c#3@2 ~ [c#3@3 c#3]'),
+  // 37–43 · O simile di Solima ai fati ... o t’ispiri il Signore un concento
+  sing(solyma,.47,bassAccent), sing(beats(fifth+'@2','[c#4 ~]','[c#4@3 c#4]'),.42,'c#3@2 [c#3 ~] [c#3@3 c#3]'),
+  sing(solyma,.52,bassAccent), sing(beats(fifth,'c#4@2','[a#4@3 g#4]'),.62,'c#3@3 [a#3@3 g#3]'),
+  sing(homeland,.72), sing(landing,.66), sing(fragrant,.79),
+  // 44–51 · Che ne infonda al patire virtù. Final tonic tied into bar 50.
+  shape(sing(virtue,.82),.76,1.06), shape(sing(suffer,.87),1,.72),
+  shape(sing(virtue,.77),.74,1.04), shape(sing(suffer,.81),1,.66),
+  shape(sing(beats('[f#4 ~]',group(home+'@3',home),home,group(home+'@3',home)),.49,'[f#3 ~] [f#3@3 f#3] f#3 [f#3@3 f#3]'),1,.70),
+  sing(home,.41,'f#3',1.25), silenceBar, silenceBar
+]
+
+// A six-note left-hand wave per beat, with the bass inversions of the vocal score.
+const wave = (a,b,c,d) => group(a,b,c,d,c,b)
+const F = wave('f#2','a#2','c#3','f#3')
+const G7 = wave('g#2','b#2','d#3','g#3')
+const CoverG = wave('g#2','c#3','e#3','g#3')
+const dominantOnG = wave('g#2','b2','c#3','e#3')
+const openingOnG = wave('g#2','b2','c#3','g#3')
+const invertedG = wave('g#2','d#3','g#3','b#3')
+const C = wave('c#3','e#3','g#3','c#4')
+const suspension = wave('c#3','f#3','g#3','b#3')
+const Csus = wave('c#3','f#3','a#3','c#4')
+const CinF = wave('c#3','f#3','a#3','f#4')
+const A = wave('a#2','c#3','f#3','a#3')
+const B = wave('b2','d#3','g#3','b3')
+const majorB = wave('b2','d#3','f#3','b3')
+const diminishedB = wave('b#2','d#3','f#3','a3')
+const C7 = wave('c#3','e#3','b3','c#4')
+const W = (a,b=a,c=a,d=c) => beats(a,b,c,d)
+const landingBass = W(openingOnG,dominantOnG,dominantOnG,dominantOnG)
+const rising = W(A,B,Csus,C)
+const waves = [
+  W(F),W(F),landingBass,W(A,A,B,invertedG),W(suspension,C,C,C7),W(F),landingBass,rising,W(F,F,F,CinF),
+  W(C,C,invertedG,G7),W(C,C,F,F),W(CoverG,CoverG,G7,G7),W(C,C,C,C7),
+  W(F),landingBass,rising,W(F),
+  W(C),W(G7,G7,C,C),W(G7),W(Csus,C,C,C),W(C),W(G7,G7,C,C),W(G7),
+  beats(C,C,'c#3','[c#3@3 c#3]')
+]
+const accompaniment = waves.map((notes,i) => keys(notes, i === 17 || i === 21 ? .45 : .33, .81))
+
+// The arpeggios change hands for “O simile”. A chromatic scale leads back into the tune.
+const sweep = beats('[~ c#5 e#5 g#5 b5 e#6]','[g#6 ~]',
+  '[~ c#5 f#5 a5 c#6 f#6]','[a6 ~]')
+const fall = beats('[~ g#6 e#6 c#6 g#5 e#5]', '[c#6 g#5 e#5 c#5 g#4 e#4]', '[c#4 ~]', '~')
+const climb = beats('[~ f#4 g4 g#4 a4 a#4]', '[b4 c5 c#5 d5 d#5 e5]',
+  '[e#5 f#5 g5 g#5 a5 a#5]', '[b5 c6 c#6 d6 d#6 e6]')
+const lowChord = '[c#3,e#3,b3]'
+const minorChord = '[c#3,f#3,a3]'
+const pillars = repeatText(lowChord,minorChord)
+const interlude = [
+  stack(keys(sweep,.34),strings(pillars,.19)),
+  stack(keys(fall,.31),strings('[c#3,e#3,g#3]@2 [c#2 ~] [c#3@3 c#3]',.22)),
+  stack(keys(sweep,.37),strings(pillars,.21)),
+  stack(keys(climb,.34),strings('[c#3,e#3,g#3]@3 [a#3@3 g#3]',.24))
+]
+
+// Returning chorus: the high instruments answer in short groups above the voices.
+const ripple = (a,b,c) => group('~',a,b,a,c,a)
+const rf = ripple('c#5','b#4','d#5')
+const rg = ripple('c#5','b4','d5')
+const ra = ripple('e#5','d#5','f#5')
+const rb = ripple('d#5','c#5','e#5')
+const answers = [
+  [W(F),W(rf)], [landingBass,W(rg)], [rising,W(rf,rg,ra,rf)],
+  [W(CinF,Csus,A,G7),W(rf,rg,rb,ra)], [W(majorB,diminishedB,C,C7),W(ra,ra,rf,rf)],
+  [W(CinF,Csus,A,G7),W(rf,rg,rb,ra)], [W(majorB,diminishedB,C,C7),W(ra,ra,rf,rf)],
+  [W(CinF,Csus,A,F),W(rf)]
+].map(([left,right],i) => stack(keys(left, i === 7 ? .22 : .31, .83),keys(right, i === 7 ? .18 : .24, .68)))
+const cadence = '[f#2,c#3,f#3,a#3,c#4,f#4]'
+const lastBars = [
+  keys(beats('[[f#2,f#4] ~]', cadence+'*3', group(cadence,'~'), cadence+'*3'),.27,.65),
+  keys(beats(cadence,'~',cadence,'~'),.24,.63),
+  keys(beats(cadence,'~@3'),.23,.82)
+]
+const orchestra = slowcat(...intro,...accompaniment,...interlude,...answers,...lastBars)
+const choir = slowcat(...restBars(intro.length),...singing)
+const original = stack(orchestra,choir).room(.14).roomsize(1.6).filterWhen(t => t < 51)
+original

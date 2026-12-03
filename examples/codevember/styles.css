@@ -1,0 +1,220 @@
+:root {
+  color-scheme: light;
+  --paper: #f8f7f4;
+  --ink: #232320;
+  --muted: #56544d;
+  --rule: #d7d4cd;
+  --accent: #2e4f65;
+  --sans: "Helvetica Neue", Arial, sans-serif;
+  --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 1rem/1.5 var(--sans);
+}
+
+.shell {
+  width: min(100% - clamp(2rem, 8vw, 8rem), 80rem);
+  margin-inline: auto;
+}
+
+.masthead {
+  padding-block: 1rem;
+  border-bottom: 1px solid var(--rule);
+  font-size: 0.9375rem;
+}
+
+.platform {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 5px;
+}
+
+.title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  column-gap: 2rem;
+  row-gap: 0.5rem;
+  padding-block: clamp(2.25rem, 6vw, 5.5rem) clamp(1.75rem, 3.5vw, 3.5rem);
+}
+
+h1 {
+  margin: 0;
+  font: 400 clamp(3rem, 9.4vw, 8.75rem)/0.99 var(--serif);
+  letter-spacing: -0.066em;
+}
+
+.title time {
+  color: var(--muted);
+  font-size: 0.9375rem;
+}
+
+.catalogue {
+  --caption-inset: clamp(1rem, 2.1vw, 2.125rem);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+  margin-block: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.entry {
+  position: relative;
+  display: block;
+  color: inherit;
+  text-decoration: none;
+}
+
+.entry figure {
+  position: relative;
+  overflow: hidden;
+  margin: 0;
+}
+
+.cover {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  background: #333;
+  object-fit: cover;
+  object-position: center var(--cover-position, 50%);
+  transform: scale(var(--cover-zoom, 1));
+}
+
+.caption {
+  --caption-tint: var(--image-tint, 0);
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  display: grid;
+  gap: 0.25rem;
+  isolation: isolate;
+  padding: var(--caption-inset);
+  color: #fff;
+}
+
+.caption--black {
+  --caption-wash: 255 255 255;
+  color: #000;
+}
+
+.caption::before {
+  position: absolute;
+  z-index: -1;
+  inset: -2.5rem -4rem 0 0;
+  background: rgb(var(--caption-wash, 0 0 0) / var(--caption-tint, 0));
+  mask-image:
+    linear-gradient(to right, #000 calc(100% - 4rem), transparent),
+    linear-gradient(to top, #000 calc(100% - 2.5rem), transparent);
+  mask-composite: intersect;
+  pointer-events: none;
+  content: "";
+}
+
+.day {
+  font: 600 0.875rem/1.2 ui-monospace, "SFMono-Regular", Consolas, monospace;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+
+.prompt {
+  font: 400 clamp(1.5rem, 3.15vw, 2.75rem)/1.04 var(--serif);
+}
+
+a.entry:hover .prompt,
+a.entry:focus-visible .prompt {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.16em;
+}
+
+a.entry:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: -5px;
+  z-index: 1;
+}
+
+a.entry:focus-visible::after {
+  position: absolute;
+  inset: 2px;
+  border: 1px solid #000;
+  pointer-events: none;
+  content: "";
+}
+
+.unpublished {
+  display: grid;
+  place-items: center;
+  background: #eeece6;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.site-footer {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 1.5rem 3rem;
+  margin-block-start: clamp(2.5rem, 6vw, 5rem);
+  padding-block: clamp(2rem, 4vw, 3.5rem);
+  border-top: 1px solid var(--rule);
+}
+
+.footer-intro h2 {
+  margin: 0;
+  font: 400 clamp(1.75rem, 3.4vw, 2.75rem)/1.1 var(--serif);
+  letter-spacing: -0.03em;
+}
+
+.footer-intro p {
+  margin: 0.5rem 0 0;
+  color: var(--muted);
+}
+
+.footer-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.5rem;
+}
+
+.footer-links a {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  color: var(--accent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.24em;
+}
+
+@media (prefers-contrast: more) {
+  .caption {
+    --caption-tint: 0.8;
+  }
+}
+
+@media (min-width: 40rem) {
+  .catalogue {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 64rem) {
+  .catalogue {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
