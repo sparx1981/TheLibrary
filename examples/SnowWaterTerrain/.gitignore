@@ -1,6 +1,0 @@
-# Per-study intermediate QA PNG dumps (comparative sheets in fur/review/compare_*.png are tracked)
-fur/review/*/
-# Fibre per-study panel dumps; qa_sheet.png and orbit_strip.png per study are tracked
-fibres/review/*/*
-!fibres/review/*/qa_sheet.png
-!fibres/review/*/orbit_strip.png

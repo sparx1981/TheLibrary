@@ -1,28 +1,5 @@
 [
   [
-    "Akella---Codevember-2026",
-    "Akella’s Codevember",
-    "Yuri Artiukh’s daily creative coding experiments.",
-    "built"
-  ],
-  [
-    "Ttillberg---Codevember-2026",
-    "Tillberg’s Codevember",
-    "Theo Tillberg’s daily sketches and experiments.",
-    "built"
-  ],
-  [
-    "codevember",
-    "Codevember Index",
-    "A directory of Codevember experiments.",
-    "static",
-    [
-      "index.html",
-      "styles.css",
-      "assets"
-    ]
-  ],
-  [
     "2026-codevember-11-rust",
     "Rust",
     "Day 11 · Interactive sketch.",
@@ -89,49 +66,5 @@
     "Bolt",
     "Day 21 · Interactive sketch.",
     "vite"
-  ],
-  [
-    "canopy-passage",
-    "Canopy Passage",
-    "Explore a procedural jungle.",
-    "portable",
-    "Canopy Passage.html"
-  ],
-  [
-    "rain-alley",
-    "Rain Alley",
-    "Walk through a rainy Shinjuku alley in WebGL.",
-    "static",
-    [
-      "index.html"
-    ]
-  ],
-  [
-    "Unlimited-SVG",
-    "Unlimited SVG",
-    "Animated case studies from the SVG generation toolkit.",
-    "media",
-    "assets/unlimited-svg-case-studies.gif"
-  ],
-  [
-    "SnowWaterTerrain",
-    "Snow, Water & Terrain",
-    "A gallery of rendered terrain and material studies.",
-    "images",
-    "previews"
-  ],
-  [
-    "papercraft",
-    "Papercraft",
-    "Rendered paper landscapes from the Papercraft skill.",
-    "images",
-    "skills/papercraft/assets/gallery"
-  ],
-  [
-    "kathykato-codevember",
-    "Kathy Kato’s Codevember",
-    "Thirty days of creative CSS art.",
-    "sketches"
-  ],
-  ["mattdesl-codevember","Matt DesLauriers Codevember","Browser experiments from the 2015 challenge.","static",["1.html","11.html","13.html","14.html","15.html","16.html","17.html","19.html","2.html","20.html","21.html","22.html","23.html","26.html","27.html","28.html","29.html","3.html","30.html","5.html","6.html","7.html","8.html","9.html","index.html","assets","static","src/grid"]]
+  ]
 ]
