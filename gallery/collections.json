@@ -1,1 +1,32 @@
-[["Akella---Codevember-2026","codevember-studio","Studio sketches","collection"],["Ttillberg---Codevember-2026","codevember-playground","Sketchbook","collection"],["codevember-realtime","codevember-realtime","Real-time studies","static-collection"],["codevember-interactive","codevember-interactive","Interactive sketches","vite-collection"]]
+[
+  [
+    "Akella---Codevember-2026",
+    "codevember-studio",
+    "Studio sketches",
+    "collection"
+  ],
+  [
+    "Ttillberg---Codevember-2026",
+    "codevember-playground",
+    "Sketchbook",
+    "collection"
+  ],
+  [
+    "codevember-realtime",
+    "codevember-realtime",
+    "Real-time studies",
+    "static-collection"
+  ],
+  [
+    "codevember-interactive",
+    "codevember-interactive",
+    "Interactive sketches",
+    "vite-collection"
+  ],
+  [
+    "codevember-experiments",
+    "codevember-experiments",
+    "Scene and sound studies",
+    "mixed-collection"
+  ]
+]

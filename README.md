@@ -1,8 +1,8 @@
 # The Library
 
-[Open the Codevember 2026 gallery](https://sparx1981.github.io/TheLibrary/). Every daily demo opens directly from the gallery and includes a link to its code in this repository.
+[Open the Codevember 2026 gallery](https://sparx1981.github.io/TheLibrary/). Every card includes an original preview image, a direct demo link, and a link to its code in this repository.
 
-The source snapshots live under `examples/`. The collection includes four daily series and eight standalone sketches. The original 2026 catalogue is also retained as source.
+The source snapshots live under `examples/`. The collection includes five collections and eight standalone sketches. The original 2026 catalogue is also retained as source.
 
 ## Build the demo gallery
 

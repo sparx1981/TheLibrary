@@ -1,6 +1,6 @@
-import { cp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { access, cp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
-import { join } from 'node:path';
+import { extname, join } from 'node:path';
 
 const projects = JSON.parse(await readFile('gallery/projects.json', 'utf8'));
 const collections = JSON.parse(await readFile('gallery/collections.json', 'utf8'));
@@ -25,6 +25,7 @@ input { box-sizing: border-box; display: block; background: #192126; border: 1px
 article { display: flex; flex-direction: column; border: 1px solid #334340; border-radius: .75rem; padding: 1.2rem; background: #192126; }
 article[hidden] { display: none; }
 nav { display: flex; gap: 1rem; flex-wrap: wrap; margin-top: auto; }
+.preview { display: block; width: 100%; aspect-ratio: 16 / 10; object-fit: cover; border-radius: .45rem; margin-bottom: .9rem; background: #101417; }
 .context { font-size: .875rem; margin: 0 0 .45rem; }
 `;
 function page(title, content) {
@@ -35,10 +36,20 @@ function run(command, args, cwd) {
   execFileSync(windows ? 'cmd.exe' : command, windows ? ['/d', '/s', '/c', [command, ...args].join(' ')] : args, { cwd, stdio: 'inherit' });
 }
 
-function addCard({ folder, day, title, series, description = '', href, sourcePath }) {
-  const number = String(day).padStart(2, '0');
-  const context = [`Day ${number}`, series].filter(Boolean).join(' · ');
-  cards.push({ day, html: `<article><p class="context">${esc(context)}</p><h2>${esc(title)}</h2>${description ? `<p>${esc(description)}</p>` : ''}<nav aria-label="${esc(`${title}, ${context}`)}"><a href="${href}">Open demo</a><a href="${source}${folder}${sourcePath}">Source code</a></nav></article>` });
+async function addCard({ folder, day, title, series, description = '', href, sourcePath, previews }) {
+  let image;
+  for (const candidate of previews) {
+    try { await access(candidate); } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      continue;
+    }
+    const filename = href.slice('demos/'.length, -1).replaceAll('/', '-') + extname(candidate);
+    image = 'previews/' + filename;
+    await cp(candidate, join(site, image));
+    break;
+  }
+  if (!image) throw new Error('Missing preview for ' + href);
+  cards.push({ day, html: `<article><img class="preview" src="${image}" alt="" width="480" height="300" loading="lazy" decoding="async"><p class="context">${esc(series)}</p><h2>${esc(title)}</h2>${description ? `<p>${esc(description)}</p>` : ''}<nav aria-label="${esc(`${title}, ${series}`)}"><a href="${href}">Open demo</a><a href="${source}${folder}${sourcePath}">Source code</a></nav></article>` });
 }
 async function preserveNotices(from, to) {
   for (const file of await readdir(from, { withFileTypes: true })) {
@@ -81,7 +92,7 @@ async function buildCollection(from, to, folder, slug) {
 }
 
 await rm(site, { recursive: true, force: true });
-await mkdir(site, { recursive: true });
+await mkdir(join(site, 'previews'), { recursive: true });
 await writeFile(join(site, '.nojekyll'), '');
 const cards = [];
 for (const [folder, title, description, type, files] of projects) {
@@ -99,9 +110,9 @@ for (const [folder, title, description, type, files] of projects) {
   const entry = join(to, 'index.html');
   await writeFile(entry, await pageWithoutAuthorMetadata(entry));
   await preserveNotices(from, to);
-  addCard({ folder, day: Number(folder.split('-')[2]), title, series: 'Standalone sketches',
+  await addCard({ folder, day: Number(folder.split('-')[2]), title, series: 'Standalone sketches',
     description: description.replace(/^Day \d+ · /, '').replace('Interactive sketch.', ''),
-    href: `demos/${folder}/`, sourcePath: '' });
+    href: `demos/${folder}/`, sourcePath: '', previews: [join(to, 'thumbnail.jpg')] });
 }
 
 for (const [folder, slug, series, type] of collections) {
@@ -118,16 +129,36 @@ for (const [folder, slug, series, type] of collections) {
     run('npm', ['ci'], from);
     run('npm', ['run', 'build'], from);
     await cp(join(from, 'dist'), to, { recursive: true });
+  } else if (type === 'mixed-collection') {
+    await cp(join(from, 'favicon.svg'), join(to, 'favicon.svg'));
+    for (const day of dayFolders) {
+      const sketch = join(from, day);
+      const target = join(to, day);
+      if (day === '22') {
+        run('npm', ['ci'], sketch);
+        run('npm', ['run', 'build'], sketch);
+        await cp(join(sketch, 'dist'), target, { recursive: true });
+      } else {
+        await cp(sketch, target, { recursive: true });
+      }
+    }
   } else {
     for (const dir of [...dayFolders, 'assets', 'css', 'default', 'modules', 'shaders', 'third_party']) {
       await cp(join(from, dir), join(to, dir), { recursive: true });
     }
   }
   const descriptions = new Map();
+  const titles = new Map();
   if (type === 'static-collection') {
     const readme = await readFile(join(from, 'README.md'), 'utf8');
     for (const match of readme.matchAll(/^\| \[(\d+)\]\([^)]+\) \| [^|]+ \| ([^|]+) \|/gm)) {
       descriptions.set(Number(match[1]), match[2].trim());
+    }
+  }
+  if (type === 'mixed-collection') {
+    const readme = await readFile(join(from, 'README.md'), 'utf8');
+    for (const match of readme.matchAll(/^- Day (\d+): \[([^\]]+)\]/gm)) {
+      titles.set(Number(match[1]), match[2]);
     }
   }
   await preserveNotices(from, to);
@@ -138,9 +169,16 @@ for (const [folder, slug, series, type] of collections) {
     const entry = join(to, urlDay, 'index.html');
     const html = await pageWithoutAuthorMetadata(entry);
     await writeFile(entry, html);
-    const title = prompts[day - 1];
+    const title = titles.get(day) ?? prompts[day - 1];
     const description = descriptions.get(day) ?? '';
-    addCard({ folder, day, title, series, description, href: `demos/${slug}/${urlDay}/`, sourcePath: `/${folderDay}` });
+    const previewPaths = {
+      'codevember-studio': [join(to, urlDay, 'cover.jpg')],
+      'codevember-playground': [join(to, urlDay, 'screengrab.png'), join(from, folderDay, 'about', 'before-after.jpg')],
+      'codevember-realtime': [join(from, 'screenshots', urlDay + '.jpg')],
+      'codevember-interactive': [join(to, 'thumbs', folderDay + '.jpg')],
+      'codevember-experiments': [join(to, urlDay, 'social-preview.png'), join(to, urlDay, 'social-preview.jpg')],
+    };
+    await addCard({ folder, day, title, series, description, href: `demos/${slug}/${urlDay}/`, sourcePath: `/${folderDay}`, previews: previewPaths[slug] });
   }
 }
 cards.sort((a, b) => a.day - b.day);
@@ -149,7 +187,7 @@ cards.sort((a, b) => a.day - b.day);
 await writeFile(join(site, 'index.html'), page('The Library', `
 <header><a href="https://github.com/sparx1981/TheLibrary">GitHub repository</a><h1>The Library</h1>
 <p>Browse ${cards.length} Codevember 2026 demos. Some interactive sketches require WebGL 2 or WebGPU.</p></header>
-<main><label for="search">Find a demo</label><input type="search" id="search" placeholder="Search by title, day, or series">
+<main><label for="search">Find a demo</label><input type="search" id="search" placeholder="Search by title or series">
 <p id="empty" role="status" hidden>No matching demos.</p><div class="grid">${cards.map(card => card.html).join('')}</div></main>
 <script>
 const search = document.querySelector('#search');
