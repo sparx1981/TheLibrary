@@ -105,6 +105,11 @@ for (const [name, title, description, type, data] of projects) {
     }
     await writeFile(join(to, 'index.html'), page(title, `<header><a href="../../">The Library</a><h1>${esc(title)}</h1><p>${esc(description)}</p></header>${content}`));
   }
+  for (const file of await readdir(from, { withFileTypes: true })) {
+    if (file.isFile() && /^(licen[cs]e|copying|notice|third_party_notices|credits?)(\.[^/]+)?$/i.test(file.name)) {
+      await cp(join(from, file.name), join(to, file.name));
+    }
+  }
   await readFile(join(to, 'index.html'));
   const label = ['media', 'images'].includes(type) ? 'View previews' : 'Open demo';
   cards.push(`<article><h2>${esc(title)}</h2><p>${esc(description)}</p><nav aria-label="${esc(title)} links"><a href="demos/${name}/">${label}</a><a href="${source}${name}">Source code</a></nav></article>`);
