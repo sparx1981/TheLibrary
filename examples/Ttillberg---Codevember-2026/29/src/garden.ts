@@ -7,6 +7,7 @@
 // far edge of the water 1 m behind the bridge, the nearest water 3.3 m from the eye.
 
 import { BAKED } from './baked';
+import { KIND } from './kinds';
 
 export type RGB = [number, number, number];
 type V3 = [number, number, number];
@@ -32,19 +33,25 @@ export interface Strokes {
   bend: Float32Array;
   /** which thing a stroke belongs to (the water, the bridge, the willow, a bush): strokes of one thing are worked into each other (smudge.ts) */
   group: Float32Array;
+  /** the kind of thing it is, tuned on its own (kinds.ts) */
+  kind: Float32Array;
+  /** the kind of each group (below 4096): for the smudge pass, which knows a pixel only by its group */
+  groupKind: Uint8Array;
 }
 
 export const GROUND = 0, COLOUR = 1, DETAIL = 2, LIGHT = 3;
 /** The things the garden is made of, whose strokes are worked into each other; every mass (a tree, a bush, a yew) is one of its own, from 100 on. */
-const GROUP = { trees: 1, banks: 2, water: 3, bridge: 4, willow: 5, way: 6, arches: 7, beds: 10, house: 13, sky: 14, flowers: 15, pads: 17 };
+export const GROUP = { trees: 1, banks: 2, water: 3, bridge: 4, willow: 5, way: 6, arches: 7, beds: 10, house: 13, sky: 14, flowers: 15, pads: 17 };
 let nextMass = 100;
+/** The kind of a group's strokes, where nothing says otherwise (kinds.ts). */
+const kindOfGroup = (g: number) => g >= 100 ? KIND.bushes : ({ 1: KIND.leafWall, 2: KIND.banks, 3: KIND.water, 4: KIND.bridge, 5: KIND.willow, 6: KIND.way, 7: KIND.arches, 10: KIND.beds, 13: KIND.house, 14: KIND.sky, 15: KIND.flowers, 17: KIND.pads } as Record<number, number>)[g] ?? KIND.way;
 /**
  * `flat` for a stroke lying on the water that was drawn out toward his eye, as far as the water is
  * foreshortened from where he stood (so that on his canvas it is a short upright dab): the shader lays it
  * again for yours, wherever you are (stroke.vert.glsl). 1 is a stroke that lies flat and is not.
  */
 const SEEN_FROM_HIM = 2;
-/** The same, and what the water holds: the shader turns it to the water of the Nymphéas from 1903 on. */
+/** The same, and what the water holds. */
 const REFLECTION = 3;
 
 // ---- small tools
@@ -89,11 +96,14 @@ const ss = (x: number, a: number, b: number) => {
 // Grande Allée: the fence of the water garden 7.6, the road and the old railway 12.9, the wall of the
 // Clos Normand 17.3, the allée from its gate at 20.3 to 76.9, the front of the house at 89. That line
 // meets the bridge at its north end and runs on 21° east of it: the bridge is not quite on the axis.
+// He stood west of the bridge, at the end of the water on that side, looking east over it (the plan of the
+// garden has the path come round there): the plan is laid with its east away from him, beyond the bridge, and
+// its north on his left, so the axis leaves from the left foot of the bridge.
 const TURN = (21.2 * Math.PI) / 180;
-const DX = Math.cos(TURN), DZ = Math.sin(TURN);
+const DX = -Math.cos(TURN), DZ = -Math.sin(TURN);
 /** The pillar of roses on the canvas of the house, at the top of the way (t, l): placed from where he stood. */
 const PILLAR = [83.1, 1.4]; // (to the side of the way, so that walking up it you pass it)
-const AXIS = { x: 4.2, z: 0, fence: 7.6, rails: [9.8, 11.2], road: [13.2, 17.0], wall: 17.3, allee: [20.3, 76.9], house: 89, front: [-14.3, 25.8] };
+const AXIS = { x: -4.2, z: 0, fence: 7.6, rails: [9.8, 11.2], road: [13.2, 17.0], wall: 17.3, allee: [20.3, 76.9], house: 89, front: [-14.3, 25.8] };
 /** metres along the axis from the north foot of the bridge, and to the east of it */
 const along = (x: number, z: number) => (x - AXIS.x) * DX + (z - AXIS.z) * DZ;
 const aside = (x: number, z: number) => -(x - AXIS.x) * DZ + (z - AXIS.z) * DX;
@@ -121,7 +131,8 @@ function axisYear(t: number) {
 export function yearOfPlace(x: number, z: number) {
   const t = along(x, z), l = Math.abs(aside(x, z));
   const out = t > 6 ? 1 : ss(t, 0.5, 5) * (1 - ss(l, 2, 5)); // leaving the pond through the trees
-  return pondYear(z) + (axisYear(t) - pondYear(z)) * out;
+  const here = pondYear(z) + (axisYear(t) - pondYear(z)) * out;
+  return here + (EAST_YEAR - here) * eastOf(x, z); // (and round the east of it, the Nymphéas)
 }
 /**
  * How far from the pond you are, for its sound: 0 round it and on the bridge, going up through the willows and
@@ -139,7 +150,7 @@ export function fromPond(x: number, z: number) {
  * the allée, where the house comes.
  */
 export function lineOf(x: number, z: number): number | null {
-  if (onDeck(x, z)) return Y(1905.5 + (1918.5 - 1905.5) * ss(x, -BRIDGE.half * 0.8, BRIDGE.half * 0.6));
+  if (onDeck(x, z)) return Y(1905.5 + (1918.5 - 1905.5) * ss(-x, -BRIDGE.half * 0.8, BRIDGE.half * 0.6));
   const t = along(x, z), l = Math.abs(aside(x, z));
   const out = t > 6 ? 1 : ss(t, 0.5, 5) * (1 - ss(l, 2, 5));
   if (out < 0.4 && !(t > -0.5 && l < 3)) return null; // round the pond (and not at the bridge's far foot)
@@ -168,22 +179,52 @@ export function groundAt(x: number, z: number) {
   return onDeck(x, z) ? Math.max(0, deckTop(Math.max(-BRIDGE.half, Math.min(BRIDGE.half, x)))) : 0;
 }
 /**
- * Where you can walk: round the pond, on it, over the bridge, and on to the house. Through the canvas you are
- * on the strip of bank where he stood, the water at your feet, and you walk straight on out over the water of
- * his picture (stopped at its edge you were stuck, coming in): to the bridge, over it, and out at its north
- * foot. The land of the right bank and the far one are shut (trees, reeds), so the bridge is the only way.
+ * Where you can walk: anywhere on the ground of the two gardens, through the beds and the trees, but not on the
+ * water of the east, through the rails of the bridge, into the house and the buildings of the Clos, or off the
+ * edge of the ground. (Held to the paths it was a maze: past the bridge you were stuck, short of the path.) His
+ * water you walk on, as you come in through the canvas: out over it to the bridge.
  */
 export function walkable(x: number, z: number) {
   if (onDeck(x, z)) return true;
   if (Math.abs(z) < 0.7 && Math.abs(x) < BRIDGE.half + 0.15) return false; // its rails, and the water under it
+  if (onEastWater(x, z)) return false;
+  const t = along(x, z), l = aside(x, z);
+  if (t < AXIS.fence + 0.3) {
+    // the water garden: its ground, a little in from its edge (and the far end of the path round the water,
+    // which goes on out past it)
+    const [x0, x1, z0, z1] = GARDEN_BOUNDS;
+    return (Math.abs(l) < 74 || toLoop(x, z) < 1.5) && x > x0 + 3 && x < x1 - 3 && z > z0 + 3 && z < z1 - 3;
+  }
+  // the Clos Normand: up to the trees behind the house, not into the house or the barn, the studio, the glass
+  if (t > 106 || l < -74 || l > 67) return false;
+  if (t > AXIS.house - 1.6 && l > AXIS.front[0] - 0.5 && l < AXIS.front[1] + 0.5) return false;
+  for (const r of CLOS.houses) if (inRect(t, l, r, 0.4)) return false;
+  for (const r of CLOS.glass) if (inRect(t, l, r, 0.4)) return false;
+  return Math.hypot(t - PILLAR[0], l - PILLAR[1]) > 0.7; // the pillar of roses at the top of the way
+}
+/** Where the way was, round the pond, over the bridge and on up to the house: the trees stand off it. */
+function onTheWay(x: number, z: number) {
+  if (onDeck(x, z)) return true;
+  if (Math.abs(z) < 0.7 && Math.abs(x) < BRIDGE.half + 0.15) return false; // its rails, and the water under it
   if (x > -9.8 && x < 7 && z > -1.5 && z < 9.6) {
     // (round the pond, inside the trees: on the left out past the corner of the water, which widens toward him)
-    if (z < -0.7) return false; // the far bank, behind the bridge
-    // the water, all of it, and the land of the left bank; the land of the right bank only by its north foot
-    if (x > bankX(1, z) + 0.4 && z > 1.7 && z < WATER.z1 + 0.3) return false;
+    // the far bank, behind the bridge: only where the way to the house leaves it, at its north (left) foot
+    if (z < -0.7) return along(x, z) > -0.5 && Math.abs(aside(x, z)) < 1.6;
+    // the water, all of it, and the land of the left bank; not the land of the right one
+    if (x > bankX(1, z) + 0.4 && z < WATER.z1 + 0.3) return false;
     return true;
   }
+  // the path round the west end of the water, behind where he stood
+  if (toWest(x, z) < 1.1) return true;
+  // the land round the end of his pond, left of it and behind him: anywhere
+  if (between(x, z)) return true;
+  // round the east of the pond, beyond the bridge: the path, not the banks
+  if (z < -1.5 || eastOf(x, z) > 0) {
+    if (toLoop(x, z) < 1.1 && !onEastWater(x, z) && Math.hypot(x, z - 4) > 10.5) return true; // (not its way over the bridge)
+    if (eastOf(x, z) > 0.5) return false;
+  }
   const t = along(x, z), l = aside(x, z);
+  if (t > AXIS.wall + 0.5 && closWalk(t, l)) return true; // the paths and the lawns of the Clos Normand
   if (t < -0.5 || t > AXIS.house - 1.6) return false;
   if (Math.abs(t - AXIS.fence) < 0.6 || Math.abs(t - AXIS.wall) < 0.6) return Math.abs(l) < 1.1; // the two gates
   if (t < AXIS.fence) return Math.abs(l) < 1.6;
@@ -272,8 +313,17 @@ class Brush {
   params = new Float32Array(this.cap * 4);
   bend = new Float32Array(this.cap * 3);
   grp = new Float32Array(this.cap);
+  knd = new Float32Array(this.cap);
+  groupKind = new Uint8Array(4096);
+  /** The groups a kind has taken (the smudge pass knows a pixel by its group alone, so a group is one kind):
+   * a kind laid into a group another kind has, the east's water in his, gets one of its own (split). */
+  private taken = new Uint8Array(4096);
+  private splits = new Map<number, number>();
+  private nextSplit = 2047; // down from the top of what a half float holds exactly, the masses come up from 100
   /** The thing the strokes laid now belong to (GROUP, or a mass of its own). */
   group = 0;
+  /** The kind of thing they are (kinds.ts), or −1: the kind of their group. */
+  kind = -1;
   /** How much the strokes laid now curl, by where they are: their ends turn a random way across them. */
   curl: ((p: V3) => number) | null = null;
   /** The next stroke only: the way its ends turn, its length how far (1: the ends a fifth of its length aside). */
@@ -309,8 +359,23 @@ class Brush {
     this.params = more(this.params, 4);
     this.bend = more(this.bend, 3);
     this.grp = more(this.grp, 1);
+    this.knd = more(this.knd, 1);
   }
   /** One stroke. len and wid are metres at 10 m from the vantage point: the shader scales them to the canvas. */
+
+  /** The group the strokes laid now go in, for their kind: theirs, or one split off it for a second kind. */
+  private groupOf(kind: number) {
+    let g = this.group;
+    if (g <= 0 || g >= 4096) return g;
+    if (this.taken[g] && this.groupKind[g] !== kind) {
+      const key = g * 64 + kind;
+      if (!this.splits.has(key)) this.splits.set(key, this.nextSplit--);
+      g = this.splits.get(key)!;
+    }
+    this.taken[g] = 1;
+    this.groupKind[g] = kind;
+    return g;
+  }
   dab(p: V3, t: V3, c: RGB, c2: RGB, len: number, wid: number, layer: number, flat = 0, sway = 0) {
     // the canvas of the place: its colour there, and the way and the length of its marks there
     const m = layer !== GROUND && this.fromCanvas ? this.fromCanvas(p) : null;
@@ -370,12 +435,15 @@ class Brush {
     }
     this.curlTo = null;
     this.bend[i3] = bend[0]; this.bend[i3 + 1] = bend[1]; this.bend[i3 + 2] = bend[2];
-    this.grp[i] = this.group;
+    const kind = this.kind >= 0 ? this.kind : kindOfGroup(this.group);
+    const group = this.groupOf(kind);
+    this.grp[i] = group;
+    this.knd[i] = kind;
     if (this.hole?.(p)) this.n--;
   }
   done(): Strokes {
     const n = this.n;
-    return { count: n, pos: this.pos.subarray(0, n * 3), tan: this.tan.subarray(0, n * 3), col: this.col.subarray(0, n * 3), col2: this.col2.subarray(0, n * 3), size: this.size.subarray(0, n * 3), params: this.params.subarray(0, n * 4), bend: this.bend.subarray(0, n * 3), group: this.grp.subarray(0, n) };
+    return { count: n, pos: this.pos.subarray(0, n * 3), tan: this.tan.subarray(0, n * 3), col: this.col.subarray(0, n * 3), col2: this.col2.subarray(0, n * 3), size: this.size.subarray(0, n * 3), params: this.params.subarray(0, n * 4), bend: this.bend.subarray(0, n * 3), group: this.grp.subarray(0, n), kind: this.knd.subarray(0, n), groupKind: this.groupKind };
   }
 }
 
@@ -529,12 +597,23 @@ function raft(u: number, v: number) {
   return (island - 0.5) * 1.3 + band * 0.52 - 0.28 - gap * 0.5;
 }
 
+/**
+ * The canvas, and as much again round it for when you are in (wide: the water spreads toward him, and at
+ * his feet it reaches far out of the picture on either side): where water() lays the water from it.
+ */
+const LAID = { U0: -2.2, U1: 2.6, V0: 0.37, V1: 1.3 };
+/** Where a point of the water is on his canvas (u right, v down; 0…1 on it): onWater the other way. */
+function onCanvas(x: number, z: number): [number, number] {
+  const dx = x - VANTAGE.eye[0], dy = -VANTAGE.eye[1], dz = z - VANTAGE.eye[2];
+  const depth = dy * Math.sin(PITCH) - dz * Math.cos(PITCH);
+  const a = dx / depth, c = (dy * Math.cos(PITCH) + dz * Math.sin(PITCH)) / depth;
+  return [(a / TAN_H + 1) / 2, (1 - c / TAN_V) / 2];
+}
+
 function water(b: Brush) {
   const r = b.rand;
   b.vary = 1;
-  // the canvas, and as much again round it for when you are in (wide: the water spreads toward him, and at
-  // his feet it reaches far out of the picture on either side)
-  const U0 = -2.2, U1 = 2.6, V0 = 0.37, V1 = 1.3;
+  const { U0, U1, V0, V1 } = LAID;
   const area = (U1 - U0) * (V1 - V0);
 
   // what the water holds: the trees behind, upside down, dragged toward the eye. A reflection is a thing
@@ -873,7 +952,7 @@ function foliage(b: Brush) {
     if (out > 0) c = mix(c, P.sky, 0.25 + 0.5 * (out / 0.9)); // out against the sky, the sky gets into them
     b.dab(p, along, c, mix(c, P.yellowGreen, 0.3), 0.07 + r() * 0.05, 0.03, out > 0 ? DETAIL : COLOUR, 0, 0.012);
   }
-  // Behind him. He never painted it, and from the room it is never seen: it is there for when you are in
+  // Behind him (now only its right end: opened). He never painted it, and from the room it is never seen: it is there for when you are in
   // and turn round, so that the garden closes. The same wall carried on, further off, in fewer and
   // looser strokes (sizes are for a canvas 10 m away, and this is half that from where he stood).
   for (let i = 0; i < 46000; i++) {
@@ -896,13 +975,20 @@ function foliage(b: Brush) {
   }
   // sky: not on the canvas, but it is there when you look up. Big slow dabs, enough of them to close it,
   // and none so low that it lies behind the trees of the picture, to be drawn there for nothing.
+  // (now left out: the sky is sky.ts, smudged, no marks. Drawn from the same numbers all the same, so that
+  // nothing after it moves)
   b.year = () => SKY_YEAR;
+  b.kind = KIND.sky;
+  const hole = b.hole;
+  b.hole = () => true;
   for (let i = 0; i < 2200; i++) {
     const a = r() * 6.283, e = 0.42 + r() * 1.14, rad = 60;
     const p: V3 = [Math.cos(a) * Math.cos(e) * rad, Math.sin(e) * rad, 4 + Math.sin(a) * Math.cos(e) * rad];
     const k = fbm(a * 3, e * 6);
     b.dab(p, [-Math.sin(a), 0.15 * (r() - 0.5), Math.cos(a)], mix(P.sky, P.cloud, k), P.cloud, 10.3, 4.5, GROUND); // the ground layer: drawn last, so the trees hide it for nothing
   }
+  b.hole = hole;
+  b.kind = -1;
   b.year = (p) => pondYear(p[2]);
 }
 // The sky is on none of these canvases. It is given one year, wherever it hangs: a little warm, never red.
@@ -945,15 +1031,39 @@ const H = {
 };
 const D: V3 = [DX, 0, DZ], E: V3 = [-DZ, 0, DX]; // along the axis, and across it (to the right, going up)
 
-/** The two weeping willows over the way out of the pond: where they stand on the axis (t, l), and how far their ropes reach. */
-const WILLOWS: [number, number, number][] = [[4.6, -2.3, 6], [6.2, 3.6, 5]];
-/** The gap the path leaves in the trees and on the bank, and the room the willows stand in. */
+/**
+ * The wall of leaves round the pond, taken down where it is not on his canvas (nothing more than 17° either side
+ * of straight ahead is): on the left, where the way to the house and the north shore leave it, on the right,
+ * so that the water of today is seen beyond his, and behind him, where the room's back was.
+ * Its end on the left is a tree lower than the rest. (A stroke left out keeps its place in the run of random
+ * numbers, so that what is on the canvas is stroke for stroke what it was.)
+ */
+function opened(p: V3) {
+  if (p[1] > 25) return false; // (the sky)
+  const a = Math.atan2(p[0], 4 - p[2]); // round the pond from straight ahead, as the wall is laid out (foliage)
+  const keep = a < 0 ? ss(a, -0.85, -0.55) : 1 - ss(a, 0.55, 0.85);
+  if (keep >= 1) return false;
+  const h = Math.abs(Math.sin(p[0] * 127.1 + p[1] * 311.7 + p[2] * 74.7) * 43758.5453) % 1;
+  return h > keep || p[1] > 6 + 12 * keep;
+}
+
+/**
+ * The weeping willows: not by the way up to the road but out along the north shore of today's water, between
+ * the path and the water, over both (the plan of the garden has the big one some 15 m east of the north foot
+ * of the bridge). Where they stand (x, z), how far their ropes reach, how high. The first is his canvas's.
+ */
+const WILLOWS: { x: number; z: number; rad: number; high: number }[] = [{ x: -0.3, z: -13.0, rad: 6, high: 17 }, { x: 3.5, z: -27.5, rad: 5, high: 15 }];
+/** Where he painted the first from (Weeping Willow, 1918–19): on the path, under its ropes, looking back at its trunk toward the water. */
+const WILLOW_EYE: V3 = [-3.7, 1.5, -14.5];
+export const WILLOW_STAND = {
+  x: WILLOW_EYE[0], z: WILLOW_EYE[2],
+  yaw: Math.atan2(-(WILLOWS[0].x - WILLOW_EYE[0]), -(WILLOWS[0].z - WILLOW_EYE[2])),
+  pitch: Math.atan2(1.5, Math.hypot(WILLOWS[0].x - WILLOW_EYE[0], WILLOWS[0].z - WILLOW_EYE[2])),
+};
+/** The gap the path leaves in the trees and on the bank. */
 function gap(p: V3) {
-  const t = along(p[0], p[2]), sl = aside(p[0], p[2]), l = Math.abs(sl);
-  if (p[1] < 2 && Math.hypot(p[0] - 4.5, p[2] - 1.0) < 1.35) return true; // the bank at the foot of the bridge
-  // the wall of leaves round the pond ran through the willows: under their ropes there is only the willow
-  // (and the grass at its foot), so it is a willow, seen whole, from the pond and from under it
-  if (p[1] > 0.6 && WILLOWS.some(([wt, wl, rad]) => Math.hypot(t - wt, sl - wl) < rad * 0.95)) return true;
+  const t = along(p[0], p[2]), l = Math.abs(aside(p[0], p[2]));
+  if (p[1] < 2 && Math.hypot(p[0] + 4.5, p[2] + 1.0) < 1.35) return true; // the bank at the foot of the bridge
   return p[1] < 4.8 && t > -0.3 && t < 9 && l < (t < 2 ? 1.0 : 1.9);
 }
 
@@ -968,6 +1078,7 @@ function axis(b: Brush) {
   // and every mark takes what it can from the canvas of its place (willow, arches, house), most of it
   b.fromCanvas = (p) => {
     const t = along(p[0], p[2]);
+    if (t > AXIS.wall && Math.abs(aside(p[0], p[2])) > 18) return null; // (the rest of the Clos Normand is on none of them)
     if (t < 13) return fromCanvas('willow', p, 0.8 * (1 - ss(t, 7, 13)));
     if (t < 76) return fromCanvas('arches', p, 0.8 * ss(t, 17, 22));
     return fromCanvas('house', p, 0.8 * ss(t, 73, 80));
@@ -1030,7 +1141,7 @@ function axis(b: Brush) {
   // ---- the ground
   const grass = (p: V3) => {
     const t = along(p[0], p[2]), sun = fbm(p[0] * 0.5 + 3, p[2] * 0.5);
-    if (r() < 0.22) return b.dab([p[0], 0.1, p[2]], lie(D, 1), darkOf(t), darkOf(t), 0.3, 0.16, GROUND, 1);
+    // (no dark laid flat under it: the ground is a bed of its own now, sky.ts)
     const c = canvasAt(t);
     const col = c === WILLOW ? (sun > 0.58 ? pick(r(), [W.light, 0.5], [W.lit, 1]) : pick(r(), [W.green, 0.5], [W.shade, 0.8], [W.ground, 1])) : c === HOUSE ? pick(r(), [H.green, 0.5], [H.teal, 0.7], [H.orange, 0.85], [H.red, 1]) : pick(r(), [R.green, 0.5], [R.teal, 0.72], [R.maroon, 0.88], [R.ochre, 1]);
     b.dab(p, up(), col, c === WILLOW ? W.olive : c === HOUSE ? H.green : R.teal, 0.16, 0.035, COLOUR);
@@ -1041,40 +1152,38 @@ function axis(b: Brush) {
     p = [p[0], 0.1, p[2]];
     const c = canvasAt(t);
     // under the paint of a path: its own warm dark, not the dark of the leaves
-    if (r() < 0.18) return b.dab(p, lie(run), c === WILLOW ? darkOf(t) : mix(R.rust, R.maroon, r() * 0.6), R.maroon, 0.3, 0.14, GROUND, 1);
     // under the willow it is dark with the light coming through in patches; in the allée orange and ochre
     let col = c === WILLOW ? (sun > 0.55 ? pick(r(), [W.light, 0.6], [W.lemon, 1]) : pick(r(), [W.ground, 0.5], [W.green, 0.8], [W.violet, 1])) : c === HOUSE ? pick(r(), [H.orange, 0.45], [H.sky, 0.7], [H.red, 0.9], [H.crimson, 1]) : pick(r(), [R.path, 0.42], [R.ochre, 0.66], [R.rust, 0.8], [R.green, 0.9], [R.light, 1]);
     col = mix(col, R.light, pale * r());
     b.dab([p[0], 0.11, p[2]], lie(run), col, mix(col, R.light, 0.4), 0.14, 0.04, COLOUR, 1);
   };
   // from the bridge to the fence: a path under the trees, and where it comes down to the water beside the bridge
-  strip(-0.6, AXIS.fence, 1.7, 0.14, 0.03, 2.2, (t) => gravel(at(t, (r() - 0.5) * 1.7), D, t < 2 ? 0.8 : 0));
-  for (let i = 0, n = 5.7 * per([4.5, 0.1, 1], 0.14, 0.03, 2.2); i < n; i++) {
-    const a = r() * 6.283, q = Math.sqrt(r()) * 1.35;
-    gravel([4.5 + Math.cos(a) * q, 0.12, 1.0 + Math.sin(a) * q], [0, 0, 1], 0.8);
-  }
+  // (its bed: smudged sand, sky.ts, createPathBed, onPathBed)
   strip(2, AXIS.fence, 7, 0.16, 0.035, 3, (t) => grass(at(t, (r() < 0.5 ? -1 : 1) * (0.85 + r() * 3.6), 0.12 + r() * 0.1)));
   // the railway, then the road, between the two gardens (the road is the nearer to the house: Wikipedia)
-  const HALF = 28; // how far the road is built to either side
+  const HALF = 28; // how far the road is built to either side in marks (beyond it, its bed: sky.ts, createClosBeds)
+  const WIDE = 72; // and how far the two gardens go, the railway and the wall of the Clos Normand
   strip(AXIS.fence, AXIS.wall, HALF * 2, 0.14, 0.03, 2.2, (t) => {
     const l = (r() * 2 - 1) * HALF;
     const p = at(t, l, 0.1);
     if (t > AXIS.road[0] && t < AXIS.road[1]) gravel(p, E, 0.6);
     else if (Math.abs(l) < 0.9) gravel(p, D, 0.3);
     else if (t > 8.7 && t < 12.3) b.dab(p, lie(E), mix(R.ballast, r() < 0.3 ? R.violet : R.stone, r() * 0.5), R.stone, 0.2, 0.09, COLOUR, 1);
-    else grass(p);
+    else if (r() < 0.35) grass(p); // (the verges: a little grass on their bed)
   });
   for (const t of AXIS.rails) {
-    const n = HALF * 2 * per(at(t, 0, 0.2), 0.3, 0.03, 2);
-    for (let i = 0; i < n; i++) b.dab(at(t + (r() - 0.5) * 0.05, (r() * 2 - 1) * HALF, 0.2), lie(E, 0.05), mix(R.blue, R.maroon, r()), R.violet, 0.3, 0.03, COLOUR, 1);
+    const n = WIDE * 2 * per(at(t, 0, 0.2), 0.3, 0.03, 2);
+    for (let i = 0; i < n; i++) b.dab(at(t + (r() - 0.5) * 0.05, (r() * 2 - 1) * WIDE, 0.2), lie(E, 0.05), mix(R.blue, R.maroon, r()), R.violet, 0.3, 0.03, COLOUR, 1);
   }
   // the Clos Normand: the allée, its borders, grass beyond
-  const WEST = -15, EAST = 16;
+  const WEST = -15; // (the front before the house, from a little west of its own edge)
   const [G0, G1] = AXIS.allee;
   const SPAN = 3.8, ARCH0 = G0 + 1.9; // from arch to arch, and the first one
   const archAt = (t: number) => Math.abs(((t - ARCH0 + SPAN * 100.5) % SPAN) - SPAN / 2); // metres to the nearest arch
-  strip(AXIS.wall, G1, EAST - WEST, 0.14, 0.03, 2.2, (t) => {
-    const l = WEST + r() * (EAST - WEST);
+  // (only by the allée: beyond, the beds and the lawns of the Clos, below)
+  const GW = -7.4, GE = 10.4;
+  strip(AXIS.wall, G1, GE - GW, 0.14, 0.03, 2.2, (t) => {
+    const l = GW + r() * (GE - GW);
     const p = at(t, l, 0.1);
     if (Math.abs(l) < 1.7) {
       // the arches lie across the path in bars of shadow
@@ -1111,27 +1220,20 @@ function axis(b: Brush) {
     }
   };
   for (const side of [-1, 1]) {
-    const out: V3 = [E[0] * side, 0, E[2] * side], back: V3 = [-out[0], 0, -out[2]], down: V3 = [-DX, 0, -DZ];
-    // either side of the path, from the trees of the pond to the fence
-    hang(AXIS.fence - 5, 8, (s, y) => at(5 + s, side * 3.4, y), side > 0 ? D : down, side * 3, side);
-    // the trees of the water garden, behind its fence, seen from the road
-    hang(HALF - 3.4, 10, (s, y) => at(6.6, side * (3.4 + s), y), back, 11 + side, side);
-    // the road and the railway run on: trees close them a little way off, pale
-    hang(AXIS.wall + 2 - 6.6, 9, (s, y) => at(6.6 + s, side * HALF, y), side > 0 ? D : down, 20 + side, side, 1);
-    // shrubs over the wall of the Clos Normand, and the trees down its sides
+    const out: V3 = [E[0] * side, 0, E[2] * side];
+    // shrubs over the wall of the Clos Normand
     hang(HALF - 2.2, 4.5, (s, y) => at(AXIS.wall + 1.6, side * (2.2 + s), y), out, 30 + side, side);
-    hang(AXIS.house + 2 - AXIS.wall, 8, (s, y) => at(AXIS.wall + s, side > 0 ? EAST : WEST, y), side > 0 ? down : D, 40 + side, side);
   }
-
   // ---- the fence of the water garden and the wall of the Clos Normand, each with its gate (carpentry
   // and masonry: straight marks)
   const curling = b.curl;
   b.curl = null;
   for (const [t, high, c, c2] of [[AXIS.fence, 1.5, W.shade, W.blue], [AXIS.wall, 1.1, R.stone, R.light]] as [number, number, RGB, RGB][]) {
-    const n = (HALF - 1.2) * 2 * high * per(at(t, 0, 1), 0.2, 0.06, 3);
+    const half = t === AXIS.wall ? WIDE : HALF;
+    const n = (half - 1.2) * 2 * high * per(at(t, 0, 1), 0.2, 0.06, 3);
     for (let i = 0; i < n; i++) {
       const side = r() < 0.5 ? -1 : 1;
-      const p = at(t + (r() - 0.5) * 0.3, side * (1.2 + r() * (HALF - 1.2)), r() * high);
+      const p = at(t + (r() - 0.5) * 0.3, side * (1.2 + r() * (half - 1.2)), r() * high);
       if (r() < 0.2) b.dab(p, lie(E), darkOf(t), c2, 0.3, 0.16, GROUND);
       else b.dab(p, lie(E), mix(c, c2, r()), c, 0.2, 0.06, COLOUR);
     }
@@ -1148,7 +1250,7 @@ function axis(b: Brush) {
 
   b.curl = curling;
 
-  // ---- the willows over the path
+  // ---- the willows on the north shore, over the path
   /** `sun` is the bearing the light comes from: the ropes on that side are yellow, the others blue-green. */
   const willow = (foot: V3, high: number, rad: number, sun: number) => {
     const fork = high * 0.42;
@@ -1178,7 +1280,9 @@ function axis(b: Brush) {
       // at the top of it, over the boughs, and inside it they are short, a roof of leaves that leaves the
       // trunk to be seen)
       const q = r() < 0.65 ? 0.62 + 0.38 * Math.sqrt(r()) : Math.sqrt(r()), rho = rad * q;
-      const top = foot[1] + high * (1.02 - 0.1 * q * q);
+      // its top a dome, not a lid: lower toward the rim, and in heads, sheaf by sheaf
+      const dome = Math.sqrt(Math.max(0, 1 - q * q)), bump = (fbm(a * 2.6 + foot[2], 1.7) - 0.5) * 0.18;
+      const top = foot[1] + high * (0.74 + 0.28 * dome + bump * (0.4 + q));
       const end = q < 0.6 ? top - 1.2 - r() * 2.6 * (0.4 + q) : foot[1] + 0.35 + r() * 1.8 * (1 - q * 0.6);
       // lit on the side of the sun, and sheaf by sheaf
       const lit = 0.5 + 0.3 * Math.cos(a - sun) * q + (fbm(a * 1.3 + foot[0], q * 3) - 0.5) * 1.1 + (r() - 0.5) * 0.25;
@@ -1188,7 +1292,7 @@ function axis(b: Brush) {
       for (let s = 0; s < steps; s++) {
         const u = (s + r()) / steps, bow = 1 + 0.12 * Math.sin(u * 3.14), sway = Math.sin(u * 7 + phase) * wave * u;
         const p: V3 = [foot[0] + Math.cos(a) * rho * bow + Math.sin(a) * sway, top + (end - top) * u, foot[2] + Math.sin(a) * rho * bow - Math.cos(a) * sway];
-        if (p[1] < 2.7 && Math.abs(aside(p[0], p[2])) < 1.3) break; // the way through, under it
+        if (p[1] < 2.7 && toLoop(p[0], p[2]) < 1.3) break; // the path through, under it
         b.dab(p, [Math.sin(a) * Math.cos(u * 7 + phase) * 0.6, -1, -Math.cos(a) * Math.cos(u * 7 + phase) * 0.6], c, lit > 0.5 ? (r() < 0.25 ? W.lemon : W.green) : W.shade, 0.14, 0.022, u > 0.6 && r() < 0.3 ? DETAIL : COLOUR, 0, 0.02 * u);
       }
     }
@@ -1198,15 +1302,15 @@ function axis(b: Brush) {
   // the light is from the south-west, behind you and to the left as you go up
   const SUN = Math.atan2(-DZ - DX * 0.6, -DX + DZ * 0.6);
   b.group = GROUP.willow;
-  for (const [[t, l, rad], high] of WILLOWS.map((w, i) => [w, [17, 15][i]] as const)) willow(at(t, l, 0.12), high, rad, SUN);
+  for (const w of WILLOWS) willow([w.x, 0.12, w.z], w.high, w.rad, SUN);
   b.group = GROUP.way;
 
   // ---- a mass round a point: the head of a tree, a yew, a rose bush
-  const head = (c: V3, rx: number, ry: number, side: number, paint: (() => RGB) | null = null, group = nextMass++) => {
+  const head = (c: V3, rx: number, ry: number, side: number, paint: (() => RGB) | null = null, group = nextMass++, coats = 2) => {
     const t = along(c[0], c[2]);
     const was = b.group;
     b.group = group;
-    const n = 9 * rx * ry * per(c, 0.1, 0.022, 2);
+    const n = 9 * rx * ry * per(c, 0.1, 0.022, coats);
     for (let i = 0; i < n; i++) {
       const a = r() * 6.283, v = r() * 2 - 1, w = Math.sqrt(1 - v * v), q = 0.75 + r() * 0.25;
       const p: V3 = [c[0] + Math.cos(a) * w * rx * q, c[1] + v * ry * q, c[2] + Math.sin(a) * w * rx * q];
@@ -1224,8 +1328,69 @@ function axis(b: Brush) {
     for (let i = 0; i < n; i++) b.dab([foot[0] + (r() - 0.5) * wide, foot[1] + r() * high, foot[2] + (r() - 0.5) * wide], [0, 1, 0], darkOf(t), R.maroon, 0.25, 0.08, COLOUR);
   };
 
+  // The trees round the way: not walls but trees, each a stem and a crown of a few rounded heads, with the
+  // sky between them (they were hung as curtains of leaves and read as cypresses), and bamboo in the water
+  // garden by the fence, as there is today.
+  const tree = (foot: V3, high: number, spread: number, side: number, pale = 0, leaves: (() => RGB) | null = null, coats = 2) => {
+    if (toPath(foot[0], foot[2]) < 1.4 || onTheWay(foot[0], foot[2]) && Math.abs(aside(foot[0], foot[2])) < 2) return; // never in the way
+    const g = nextMass++;
+    const t = along(foot[0], foot[2]);
+    // the crown from not far above the ground to the top, and the stem up into it: not a ball on a pole
+    const low = high * (0.32 + 0.12 * r()), deep = high - low;
+    stem(foot, low + deep * 0.35, 0.18 + spread * 0.05);
+    const paint = pale ? () => mix(leaves ? leaves() : leafOf(t, 0.5 + r() * 0.5, side)[0], R.ballast, pale * 0.45) : leaves;
+    // its heads: a big one in the middle of it, the others round it, high and low, so it is round, not a column
+    const lobes = 4 + Math.floor(r() * 3);
+    for (let j = 0; j < lobes; j++) {
+      const a = r() * 6.283, o = j === 0 ? 0 : spread * (0.3 + 0.35 * r());
+      const rx = spread * (j === 0 ? 0.7 : 0.4 + 0.22 * r()), ry = j === 0 ? deep * 0.48 : Math.min(rx * (0.8 + 0.3 * r()), deep * 0.4);
+      const y = j === 0 ? low + deep * 0.5 : low + ry * 0.7 + r() * Math.max(0, deep - ry * 1.7);
+      head([foot[0] + Math.cos(a) * o, y, foot[2] + Math.sin(a) * o], rx, ry, side, paint, g, coats);
+    }
+  };
+  /** A clump of bamboo: canes straight up, a little apart, leaning out, leaves in sprays from halfway up. */
+  const bamboo = (foot: V3, high: number, rad: number, side: number) => {
+    if (toPath(foot[0], foot[2]) < rad + 0.6) return;
+    const t = along(foot[0], foot[2]);
+    const was = b.group;
+    b.group = nextMass++;
+    const canes = Math.round(rad * rad * 14);
+    for (let k = 0; k < canes; k++) {
+      const a = r() * 6.283, q = rad * Math.sqrt(r()), h = high * (0.65 + 0.35 * r());
+      const lean: V3 = [Math.cos(a) * (0.08 + q * 0.06), 1, Math.sin(a) * (0.08 + q * 0.06)];
+      const base: V3 = [foot[0] + Math.cos(a) * q, foot[1], foot[2] + Math.sin(a) * q];
+      const pt = (y: number): V3 => [base[0] + lean[0] * y, base[1] + y, base[2] + lean[2] * y];
+      const steps = Math.max(3, Math.round(h / (0.35 * scaleAt(base))));
+      const [cane] = leafOf(t, 0.7, side);
+      for (let s = 0; s < steps; s++) b.dab(pt(((s + r()) / steps) * h), lean, mix(cane, W.olive, 0.4), W.lit, 0.16, 0.025, COLOUR);
+      // the leaves: fine, in sprays off the cane, drooping
+      const n = h * 3.2 * per(base, 0.1, 0.02, 1);
+      for (let i = 0; i < n; i++) {
+        const y = h * (0.35 + 0.65 * Math.sqrt(r())), side2 = r() * 6.283, reach = 0.2 + r() * 0.6;
+        const p0 = pt(y);
+        const [c, c2] = leafOf(t, 0.35 + 0.5 * (y / high) + (r() - 0.5) * 0.3, side);
+        b.dab([p0[0] + Math.cos(side2) * reach, p0[1] - reach * 0.3, p0[2] + Math.sin(side2) * reach], [Math.cos(side2), -0.35, Math.sin(side2)], c, c2, 0.09, 0.02, r() < 0.3 ? DETAIL : COLOUR, 0, 0.012);
+      }
+    }
+    b.group = was;
+  };
+  for (const side of [-1, 1]) {
+    // either side of the path, from the trees of the pond to the fence: a tree each side, set back, and bamboo
+    tree(at(4.4 + r(), side * (5.2 + r() * 1.2), 0.1), 10 + r() * 2.5, 3.6, side);
+    bamboo(at(6.6, side * (3.1 + r() * 0.4), 0.1), 5.5 + r(), 0.8, side);
+    // the trees of the water garden behind its fence, seen from the road: spaced, of all sizes, bamboo between
+    for (let l = 8.5 + r() * 2; l < WIDE; l += 4.5 + r() * 3.5) {
+      if (r() < 0.3) bamboo(at(6.4 - r() * 0.6, side * l, 0.1), 5 + r() * 2, 0.7 + r() * 0.5, side);
+      else tree(at(5.5 - r() * 2.5, side * l, 0.1), 8 + r() * 6, 2.6 + r() * 1.6, side);
+    }
+    // the road and the railway run on: trees close them at the ends of the plan, pale
+    for (let t = 7 + r() * 2; t < AXIS.wall - 0.4; t += 3.5 + r() * 2) tree(at(t, side * (WIDE + 3 - r() * 1.5), 0.1), 8 + r() * 3, 2.6 + r(), side, 1, null, 1.2);
+  }
+
+
   // ---- the Grande Allée
   // the borders: on the canvas they are the dark the arches spring from, red on the right, blue on the left
+  b.kind = KIND.borders;
   strip(G0, G1, 2 * 4.8, 0.075, 0.024, 2, (t) => {
     const side = r() < 0.5 ? -1 : 1, l = 1.7 + r() * 3.5;
     const high = (0.5 + 1.6 * fbm(t * 0.5 + side * 9, l * 0.6)) * (0.55 + 0.45 * (l - 1.7) / 3.5);
@@ -1236,12 +1401,14 @@ function axis(b: Brush) {
   });
   // nasturtiums creeping in over the gravel from both sides (giverny.org: at the end of the summer): the
   // green at the bottom corners of the canvas
+  b.kind = KIND.nasturtiums;
   strip(G0, G1, 2 * 0.8, 0.06, 0.03, 1.6, (t) => {
     const side = r() < 0.5 ? -1 : 1;
     const p = at(t, side * (1.0 + r() * 0.8), 0.12 + r() * 0.15);
     if (r() < 0.62) b.dab(p, lie(D, 0.6), mix(R.green, R.teal, r() * 0.5), R.green, 0.06, 0.03, COLOUR);
     else b.dab(p, lie(D, 0.6), pick(r(), [R.path, 0.4], [R.red, 0.8], [R.ochre, 1]), R.path, 0.05, 0.03, DETAIL);
   });
+  b.kind = -1;
   // The arches and their roses: fifteen, 3.8 m apart, 4.4 m wide and 3.6 m high (not from a source).
   // On the canvas the allée is a tunnel of arcs one inside the other, closed overhead, and nearly every
   // mark follows an arc: so here every stroke on an arch is long, and turns with it (its ends toward the
@@ -1411,19 +1578,152 @@ function axis(b: Brush) {
   for (let i = 0, n = 70 * 30 * per(at(FRONT + 10, 5, 20), 1.2, 0.6, 3.6); i < n; i++) { // (patches every way cover less than level drags: more of them)
     const l = -30 + r() * 70, y = 4 + 30 * r() ** 1.3;
     const k = fbm(l * 0.1, y * 0.15);
+    // (thinning out toward its ends, raggedly: from the side of the house its ends were straight cuts)
+    if (ss(Math.abs(l - 5), 22, 35) > fbm(l * 0.35 + 11, y * 0.3 + 7) * 0.8 + r() * 0.35) continue;
     const col = Math.abs(l - 5) > 30 && r() < 0.5 ? H.violet : y > 14 ? mix(H.sky, H.orange, k * 0.7) : mix(H.sky, H.cream, k);
     // (laid every way, in patches, as the top of the canvas is: no long drags)
     b.dab(at(FRONT + 10 + y * 0.08, l, y), [r() - 0.5, r() - 0.5, (r() - 0.5) * 0.3], col, y > 14 ? H.orange : H.cream, 0.9, 0.75, GROUND);
   }
 
+
+  // ---- the rest of the Clos Normand (CLOS, after the plan): its flower beds, the trees and the grass of its
+  // lawns, the greenhouses, the barn and the studios, and the trees round it. Its ground, the paths and the
+  // earth of the beds are not marks but beds of colour (sky.ts, createClosBeds): laid on them, only what stands.
+  b.gain = 1.3;
+  b.dabbing = null;
+  /** greens away from the canvases: the garden's own, with a blue in the shade */
+  const greens = () => pick(r(), [P.leafDark, 0.22], [P.leafMid, 0.45], [P.emerald, 0.6], [P.leafLight, 0.75], [P.yellowGreen, 0.86], [P.teal, 0.93], [P.blueGrey, 1]);
+  const blossom = () => pick(r(), [P.white, 0.28], [P.pink, 0.52], [P.cream, 0.62], [P.leafMid, 0.84], [P.leafLight, 1]);
+  // what he grew in them, in twos: tulips and wallflowers, irises, poppies, peonies, nasturtiums, asters
+  const FLOWERS: [RGB, RGB][] = [
+    [P.crimson, P.rose], [H.orange, P.yellow], [P.pink, P.white], [P.violet, P.blueGrey], [P.magenta, P.pink],
+    [P.yellow, P.white], [R.red, H.orange], [P.iris, P.violet], [P.white, P.pink], [P.rose, P.violet], [R.salmon, P.cream],
+  ];
+  // the flower beds: a run of plants each, in one colour and a second, low at its edges and tall down its middle
+  b.group = GROUP.beds;
+  b.kind = KIND.beds;
+  for (const [l0, l1, t0, t1] of CLOS.beds) {
+    const [ca, cb] = FLOWERS[Math.floor(r() * FLOWERS.length)];
+    const tall = 0.35 + r() * r() * 1.1, mid = at((t0 + t1) / 2, (l0 + l1) / 2, 0.5);
+    const n = (l1 - l0) * (t1 - t0) * per(mid, 0.08, 0.03, 2.4);
+    for (let i = 0; i < n; i++) {
+      const u = r(), v = r(), t = t0 + u * (t1 - t0), l = l0 + v * (l1 - l0);
+      const inward = Math.min(Math.min(u, 1 - u) * (t1 - t0), Math.min(v, 1 - v) * (l1 - l0));
+      const h = tall * (0.45 + 0.55 * Math.min(1, inward / 0.7));
+      if (r() < 0.5) {
+        b.dab(at(t, l, 0.05 + r() * h * 0.85), up(), greens(), P.leafDark, 0.08, 0.025, COLOUR, 0, 0.008);
+        continue;
+      }
+      const c = r() < 0.7 ? ca : cb;
+      b.dab(at(t, l, h * (0.7 + 0.3 * r())), [r() - 0.5, (r() - 0.5) * 0.6, r() - 0.5], mix(c, P.white, r() * 0.15), mix(c, P.leafDark, 0.3), 0.06, 0.04, DETAIL, 0, 0.01);
+    }
+  }
+  b.kind = -1;
+  b.group = GROUP.way;
+  // the grass of the lawns: its colour is its bed; a few blades on it, so it stands
+  for (const [l0, l1, t0, t1] of CLOS.lawns) {
+    const n = (l1 - l0) * (t1 - t0) * per(at((t0 + t1) / 2, (l0 + l1) / 2, 0.1), 0.16, 0.035, 0.35);
+    for (let i = 0; i < n; i++) {
+      const sun = r();
+      b.dab(at(t0 + r() * (t1 - t0), l0 + r() * (l1 - l0), 0.06 + r() * 0.12), up(), sun > 0.6 ? P.grassBright : sun > 0.25 ? P.grassMid : P.grassDark, P.leafLight, 0.16, 0.035, COLOUR, 0, 0.008);
+    }
+  }
+  // trees: the flowering trees of the west lawn, in rows, the lawn of the east round its round bed, the
+  // corner of the east, and all round the garden, its edges and behind the house
+  for (let t = 23 + r() * 2; t < 71; t += 6.5 + r() * 2)
+    for (const l of [-27, -19.5, -12]) tree(at(t + (r() - 0.5) * 2, l + (r() - 0.5) * 2.4, 0.1), 4.8 + r() * 2.6, 2 + r() * 0.9, -1, 0, r() < 0.45 ? blossom : greens, 1.6);
+  for (const [t, l] of [[44, 29.5], [44.5, 43], [30, 44], [28.5, 28.5]]) tree(at(t, l, 0.1), 6 + r() * 3, 2.6 + r(), 1, 0, greens, 1.6);
+  for (const [t, l] of [[23, 52], [30, 60], [38, 54], [45, 62], [50, 51.5]]) tree(at(t, l, 0.1), 8 + r() * 4, 3 + r(), 1, 0, greens, 1.6);
+  // the round bed in the east lawn: roses round a ring
+  for (let a = 0; a < 6.283; a += 0.55) {
+    const rad = 0.5 + r() * 0.25;
+    head(at(31 + Math.cos(a) * 2.3, 36.4 + Math.sin(a) * 2.3, 0.15 + rad), rad, rad * 0.85, 1, () => pick(r(), [P.rose, 0.35], [P.crimson, 0.55], [P.pink, 0.7], [P.leafMid, 0.9], [P.leafDark, 1]), GROUP.beds, 1.6);
+  }
+  for (let t = AXIS.wall + 2 + r() * 2; t < 99; t += 6 + r() * 3) {
+    tree(at(t, -75.5 + r() * 2, 0.1), 9 + r() * 5, 3 + r() * 1.4, -1, 0, greens, 1.2);
+    tree(at(t + 2, 68.5 + r() * 2, 0.1), 9 + r() * 5, 3 + r() * 1.4, 1, 0, greens, 1.2);
+  }
+  for (let l = -73 + r() * 3; l < 67; l += 6.5 + r() * 3) {
+    if (l > -34 && l < 44) continue; // (behind the house: the light he painted there, the yellow of the canvas)
+    tree(at(99.5 + r() * 2, l, 0.1), 9 + r() * 5, 3 + r() * 1.4, Math.sign(l), 0, greens, 1.2);
+  }
+  // the greenhouses and the houses: boxes with a ridged roof, the ridge the long way, in straight marks
+  const curled = b.curl;
+  b.curl = null;
+  const box = ([l0, l1, t0, t1, eaves, ridge]: number[], wall: (u: number, y: number) => [RGB, RGB], roof: () => [RGB, RGB], bars: number) => {
+    const was = b.group;
+    b.group = nextMass++;
+    b.kind = KIND.house;
+    const longT = t1 - t0 >= l1 - l0;
+    const len = longT ? t1 - t0 : l1 - l0, wide = longT ? l1 - l0 : t1 - t0, hw = wide / 2;
+    const pt = (u: number, w: number, y: number): V3 => (longT ? at(t0 + u, (l0 + l1) / 2 + w, y) : at((t0 + t1) / 2 + w, l0 + u, y));
+    const U: V3 = longT ? D : E, Wv: V3 = longT ? E : D;
+    const pitch = ridge - eaves, slope = Math.hypot(hw, pitch);
+    const sides = len * eaves * 2, ends = wide * eaves * 2 + wide * pitch, roofs = len * slope * 2, all = sides + ends + roofs;
+    // (counted for marks this size, laid half again longer and twice as wide: up close, from the paths beside
+    // them, the glass was a scatter of panes with the sky between)
+    const n = all * per(pt(len / 2, 0, eaves), 0.2, 0.06, 2.6);
+    const jit = (v: V3, k: number): V3 => [v[0] + (r() - 0.5) * k, (r() - 0.5) * k * 0.5, v[2] + (r() - 0.5) * k];
+    for (let i = 0; i < n; i++) {
+      const k = r() * all;
+      if (k < sides) {
+        const u = r() * len, y = r() * eaves, [c, c2] = wall(u, y);
+        b.dab(pt(u, r() < 0.5 ? -hw : hw, y), jit(U, 0.15), c, c2, 0.3, 0.12, COLOUR);
+      } else if (k < sides + ends) {
+        const w = (r() - 0.5) * wide, y = r() * (eaves + pitch * (1 - Math.abs(w) / hw)), [c, c2] = wall(w + len, y);
+        b.dab(pt(r() < 0.5 ? 0 : len, w, y), jit(Wv, 0.15), c, c2, 0.3, 0.12, COLOUR);
+      } else {
+        const q = r(), side = r() < 0.5 ? -1 : 1, [c, c2] = roof();
+        b.dab(pt(r() * len, side * hw * (1 - q), eaves + pitch * q), jit(U, 0.1), c, c2, 0.32, 0.13, r() < 0.15 ? GROUND : COLOUR);
+      }
+    }
+    // the frame: white bars up the walls and over the roof
+    if (bars) {
+      for (let u = 0; u <= len + 0.01; u += bars) for (const side of [-1, 1]) {
+        for (let y = 0.5; y < eaves; y += 0.25) b.dab(pt(u, side * (hw + 0.02), y), [0, 1, 0], P.white, P.cream, 0.18, 0.05, DETAIL);
+        for (let q = 0; q < 1; q += 0.25 / slope) b.dab(pt(u, side * (hw * (1 - q) + 0.02), eaves + pitch * q + 0.03), [Wv[0] * -side * hw, pitch, Wv[2] * -side * hw], P.white, P.cream, 0.18, 0.05, DETAIL);
+      }
+      for (let u = 0; u < len; u += 0.25) b.dab(pt(u, 0, ridge + 0.03), U, P.white, P.cream, 0.18, 0.06, DETAIL);
+    }
+    b.group = was;
+    b.kind = -1;
+  };
+  const pane = (): [RGB, RGB] => [pick(r(), [P.sky, 0.32], [P.white, 0.5], [P.mint, 0.66], [P.blueGrey, 0.82], [P.padLilac, 0.92], [P.leafLight, 1]), P.cloud];
+  // glass: the sky in the roof, and through the walls the green of what grows inside, pane by pane
+  const wallPane = (u: number): [RGB, RGB] => {
+    const k = fbm(Math.floor(u / 1.1) * 3.7, 2);
+    return r() < 0.55 ? [mix(pick(r(), [P.leafMid, 0.4], [P.emerald, 0.7], [P.teal, 1]), P.sky, 0.25 + 0.4 * k), P.leafMid] : pane();
+  };
+  const roofPane = (): [RGB, RGB] => [pick(r(), [P.sky, 0.3], [P.blueGrey, 0.55], [P.white, 0.75], [P.waterBlue, 1]), P.sky];
+  for (const g of CLOS.glass) box(g, (u, y) => (y < 0.5 ? [pick(r(), [R.rust, 0.5], [R.maroon, 0.8], [R.stone, 1]), R.rust] : wallPane(u)), roofPane, 1.1);
+  // the houses: pink walls, green shutters, a roof of slate or tile (the outbuilding)
+  const pinkWall = (): RGB => pick(r(), [[0.86, 0.62, 0.56], 0.4], [[0.9, 0.74, 0.64], 0.7], [[0.78, 0.53, 0.5], 0.9], [P.cream, 1]);
+  const shutters = (u: number, y: number): [RGB, RGB] => {
+    const bay = (((u / 3.2) % 1) + 1) % 1, floor = (y > 1 && y < 2.4) || (y > 3.3 && y < 4.6);
+    if (floor && bay > 0.3 && bay < 0.7) return r() < 0.6 ? [mix(P.emerald, P.teal, r()), P.leafDark] : [mix(P.darkViolet, P.blueGrey, r()), P.darkViolet];
+    return [pinkWall(), P.cream];
+  };
+  const slate = (): [RGB, RGB] => [pick(r(), [[0.42, 0.44, 0.5], 0.45], [[0.52, 0.52, 0.56], 0.75], [[0.34, 0.35, 0.42], 1]), [0.5, 0.5, 0.55]];
+  const tile = (): [RGB, RGB] => [pick(r(), [[0.62, 0.3, 0.22], 0.5], [[0.5, 0.24, 0.2], 0.8], [[0.72, 0.42, 0.3], 1]), [0.62, 0.3, 0.22]];
+  box(CLOS.houses[0], shutters, slate, 0);
+  // the studio of the Water Lilies: tall, light from the north through glass in its roof
+  box(CLOS.houses[1], (u, y) => (y > 4.2 ? pane() : [mix(pinkWall(), P.cream, 0.5), P.cream]), () => (r() < 0.45 ? pane() : slate()), 0);
+  box(CLOS.houses[2], shutters, tile, 0);
+  b.curl = curled;
+  b.group = GROUP.way;
+
   b.gain = 1.3;
 
-  // ---- the sky over all of it: low enough to stand at the ends of the road
+  // ---- the sky over all of it: low enough to stand at the ends of the road. (Left out now, as the one
+  // over the pond: sky.ts. The same numbers drawn, so nothing after it moves.)
   b.group = GROUP.sky;
+  b.hole = () => true;
   b.dabbing = null;
   b.fromCanvas = null;
   b.year = () => SKY_YEAR;
-  const zenith = at(45, 0, 0), rad = 115;
+  // (over the whole garden, the east of the pond too: from its far end the rings of a sky over the allée were
+  // near enough to be seen one by one, bars across the sky)
+  const zenith: V3 = [22, 0, 45], rad = 130;
   // in rings, each dab lapping the next and the ring below: no gaps (a dab is drawn 16 m by 7)
   for (let e = 0.02; e < 1.5; e += 0.045) {
     const n = Math.max(6, Math.ceil((6.283 * rad * Math.cos(e)) / 7.5));
@@ -1435,15 +1735,495 @@ function axis(b: Brush) {
     }
   }
   b.gain = 1;
+  b.hole = null;
+}
+
+// ---- the east of the pond: the water garden beyond the bridge, as it is today
+//
+// Out of the timeline: none of the canvases on it is of this water. He had the pond dug out east in 1901 (and
+// again about 1910), and painted it from 1903 on, the Nymphéas: so it is in their year, 1903–08, and the
+// shader gives its water their colours (stroke.vert.glsl, nympheas). Laid out on OpenStreetMap (© OpenStreetMap
+// contributors, ODbL), turned into the garden's metres on the bridge and the Grande Allée, which the plan and
+// the code agree on to 30 cm, and turned about the bridge (TURN): he stood west of it, so the water of today
+// is beyond it, its east away from him and its north on his left.
+//
+// It is one pond with his: the water runs on under the bridge, and under the wall of leaves behind it, out of
+// his picture, into the east of it. Round the water the loop of the plan's paths: from the north foot of the
+// bridge, past the willows, along the north shore between the water and the road, over the footbridge at the
+// far end, back down the south shore, and round the west end of his, behind where he stood (WEST).
+export const EAST_YEAR = Y(1905.5); // (strokes.ts knows the strokes of the east by it)
+/** The plan as OpenStreetMap has it, x/z on the bridge and the axis with the east toward +z: turned about the bridge. */
+const turned = (pts: [number, number][]) => pts.map(([x, z]): [number, number] => [-x, -z]);
+/** The Bassin aux nymphéas (OSM way 111577525), x/z; its west end, round the bridge, is his water: cut off under the wall of leaves,
+ * and on the right, where the wall is taken down (opened), brought up toward the bridge, as it is. */
+export const EAST_POND = turned([
+  [-36.8, 77.1], [-29.1, 74.9], [-26.8, 73.9], [-24.8, 71.5], [-24.1, 67.9], [-22.1, 61.3], [-18.7, 56.9], [-15.9, 54.2],
+  [-14.0, 52.3], [-12.2, 50.1], [-11.0, 46.9], [-10.2, 41.8], [-7.5, 35.3], [-1.7, 17.6], [1.0, 7.2], [0.6, 6.4], [-1.5, 5.9], [-4.0, 6.2], [-6.0, 4.6], [-7.4, 4.0], [-7.6, 6.2], [-6.2, 8.7],
+  [-9.2, 11.0], [-12.5, 11.9], [-16.5, 12.6], [-20.7, 14.6], [-23.5, 17.2], [-27.0, 20.8], [-30.1, 27.2], [-32.8, 32.6],
+  [-33.9, 37.7], [-34.4, 40.2], [-38.5, 46.5], [-41.8, 53.2], [-44.1, 59.0], [-45.5, 63.7], [-46.1, 67.8], [-43.9, 74.0],
+  [-42.0, 76.1], [-40.2, 77.0],
+]);
+/**
+ * The path round it (OSM 111577541, the footbridge 111577543 at the far end, 111577552, 111577539), from the
+ * north foot of the bridge to its south foot: it leaves the way to the house past the first willow, out of his
+ * picture, as the wall of leaves stands right behind the bridge.
+ */
+const LOOP = turned([
+  [4.2, 0.0], [6.5, 0.9], [7.0, 3.6], [5.9, 7.4], [4.4, 10.6], [3.7, 14.5], [1.2, 17.0], [-1.3, 22.9], [-3.5, 32.4], [-6.8, 39.7],
+  [-8.9, 46.8], [-9.4, 49.4], [-11.8, 52.3], [-14.5, 55.0], [-17.6, 57.9], [-19.7, 61.9], [-20.6, 67.1], [-24.0, 73.7],
+  [-29.1, 77.2], [-35.3, 79.3], [-43.6, 78.1], [-46.4, 73.4], [-46.8, 68.4], [-47.0, 61.9], [-44.4, 55.3], [-42.1, 49.4],
+  [-40.1, 45.6], [-38.1, 39.2], [-36.2, 35.5], [-33.4, 31.7], [-30.4, 22.5], [-28.1, 19.2], [-25.7, 16.3], [-23.1, 14.4],
+  [-19.4, 11.6], [-15.6, 10.3], [-12.8, 9.4], [-10.7, 7.7], [-9.6, 6.1], [-9.0, 3.4], [-9.1, 0.0],
+]);
+/** The footbridge at the far end: from, to. */
+const EAST_BRIDGE = turned([[-43.6, 78.1], [-35.3, 79.3]]) as [[number, number], [number, number]];
+/**
+ * The path round the west end of the water, where he stood: on the plan it comes down from the north foot of
+ * the bridge along the water, round its end, and back along the south of it to the bridge, by the stream. Laid
+ * after the plan, not OpenStreetMap, round his bank (which is his canvas's, and not to the plan's scale): from
+ * the way to the house, down outside his left bank, behind him, up outside his right one to the south shore.
+ */
+const WEST: [number, number][] = [
+  [-6.5, -0.9], [-10.6, 2.5], [-11.4, 7.5], [-9.4, 12.0], [-4.5, 13.8], [1.0, 14.2], [6.0, 13.8], [11.5, 12.6],
+  [13.2, 7.5], [12.6, 2.8], [10.8, -0.8], [9.6, -6.1],
+];
+const inPoly = (poly: [number, number][], x: number, z: number) => {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, zi] = poly[i], [xj, zj] = poly[j];
+    if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) inside = !inside;
+  }
+  return inside;
+};
+/** How far from a polyline (closed: back to its first point). */
+const toLine = (poly: [number, number][], x: number, z: number, closed: boolean) => {
+  let best = Infinity;
+  for (let i = 0, n = poly.length - (closed ? 0 : 1); i < n; i++) {
+    const [ax, az] = poly[i], [bx, bz] = poly[(i + 1) % poly.length];
+    const dx = bx - ax, dz = bz - az, k = Math.max(0, Math.min(1, ((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz)));
+    const ex = x - ax - dx * k, ez = z - az - dz * k;
+    best = Math.min(best, ex * ex + ez * ez);
+  }
+  return Math.sqrt(best); // (squared until here: Math.hypot is slow, and this runs for every mark tried in the east)
+};
+/** How far from the path round the east (not its way back over the bridge, which closes it as a ring). */
+const toLoop = (x: number, z: number) => toLine(LOOP, x, z, false);
+const toWest = (x: number, z: number) => toLine(WEST, x, z, false);
+/** How far from a path of the water garden. */
+const toPath = (x: number, z: number) => Math.min(toLoop(x, z), toWest(x, z));
+/** How far to the shore of the water. */
+const toShore = (x: number, z: number) => toLine(EAST_POND, x, z, true);
+/** The water of the east (his own, painted from his canvas, is not of it: it runs on into it under the wall of leaves). */
+export const onEastWater = (x: number, z: number) => inPoly(EAST_POND, x, z);
+/** The paths that are laid as a bed of sand, not in marks (sky.ts, createPathBed): round the water, behind him,
+ * and up from the bridge to the fence under the trees. Not where he stood: that is his canvas. */
+export const onPathBed = (x: number, z: number) => {
+  const t = along(x, z);
+  // (round his pond none: his canvas. But up from the foot of the bridge, behind it from his eye, the path)
+  if (onEastWater(x, z) || (inPocket(x, z) && t < 0)) return 0;
+  // 1 on the path, going to nothing half a metre out from its edge (under the grass laid there)
+  const fade = (d: number, half: number) => Math.max(0, Math.min(1, 1 - (d - half) / 1.0));
+  const up = t > -0.6 && t < AXIS.fence ? fade(Math.abs(aside(x, z)), 0.85) : 0;
+  return Math.max(up, t <= 6.5 ? fade(toPath(x, z), 1.0) : 0);
+};
+export const PATH_BOUNDS = (() => {
+  const xs = [...LOOP, ...WEST].map((p) => p[0]), zs = [...LOOP, ...WEST].map((p) => p[1]);
+  const [fx, fz] = [AXIS.x + DX * AXIS.fence, AXIS.z + DZ * AXIS.fence];
+  return [Math.min(...xs, fx, AXIS.x) - 2, Math.max(...xs, fx, AXIS.x) + 2, Math.min(...zs, fz, AXIS.z) - 2, Math.max(...zs, fz, AXIS.z) + 2];
+})();
+
+// ---- the Clos Normand, all of it, after the painted plan of the garden (a plan of about 1900, the Clos above
+// the road and the water garden below it): the allée up the middle to the house, and either side of it the
+// beds, the lawns, the greenhouses and the studios. Laid out on the plan at 0.31 m to its pixel across and
+// 0.30 m up it, the allée on its axis and the wall at the road, which puts the house where the allée has it.
+// In metres along the axis from the north foot of the bridge (t) and to the right going up (l): [l0, l1, t0, t1].
+type Rect = [number, number, number, number];
+const CLOS = {
+  /** the whole of it, wall to the trees behind the house */
+  all: [-73, 66, AXIS.wall, 99] as Rect,
+  /** its paths: gravel */
+  paths: [
+    [-72, 65, 17.6, 19.2], // inside the wall, the whole width
+    [-50, 48, 73.8, 75.4], // across, under the beds by the house
+    [-50.6, -49, 19.2, 96], [-32.2, -30.6, 19.2, 73.8], // the west's two, up from the wall
+    [24.8, 26.4, 19.2, 73.8], [46.4, 48, 19.2, 96], // and the east's
+    [7, 46.4, 47.4, 48.8], [7, 46.4, 61, 62.4], // across the beds of the east
+    [-72, -50.6, 51.8, 53.4], // to the greenhouses
+    [-49, -15, 88.6, 90.2], [26, 46.4, 88.6, 90.2], // either side of the house
+    [27, 46.4, 79.4, 96], // the yard by the studio
+  ] as Rect[],
+  /** grass: the lawn of the west with its trees, the lawn of the east with the round bed in it */
+  lawns: [[-30.6, -7.6, 19.2, 73.8], [26.4, 46.4, 27, 47.4], [-72, -50.6, 74, 76.5], [48, 66, 19.2, 52]] as Rect[],
+  /** glass: the two greenhouses of the west, the big one at the top of the east; ridges up the plan */
+  glass: [[-69.5, -65.5, 54.5, 72, 2.2, 3.4], [-63, -57.5, 54.5, 72, 2.4, 3.8], [53.5, 63.5, 76.5, 92.5, 2.8, 4.6]] as [number, number, number, number, number, number][],
+  /** buildings: the barn at the top of the west, the studio of the Water Lilies on the east, the outbuilding by the yard */
+  houses: [[-70, -53, 77.5, 93, 5.5, 9], [51, 63.5, 55, 65, 5.2, 7.6], [37, 46, 90.6, 96.5, 4.5, 7]] as [number, number, number, number, number, number][],
+  /** flower beds, each a run of plants: worked out below */
+  beds: [] as Rect[],
+};
+{
+  const B = CLOS.beds;
+  /** beds running up the plan, `wide` across with `gap` between, in [l0, l1] from t0 to t1 */
+  const rows = (l0: number, l1: number, t0: number, t1: number, wide: number, gap: number) => {
+    for (let l = l0; l + wide <= l1 + 0.01; l += wide + gap) B.push([l, l + wide, t0, t1]);
+  };
+  /** beds running across, `deep` up the plan */
+  const across = (l0: number, l1: number, t0: number, t1: number, deep: number, gap: number) => {
+    for (let t = t0; t + deep <= t1 + 0.01; t += deep + gap) B.push([l0, l1, t, t + deep]);
+  };
+  rows(-71, -51.2, 19.8, 51.2, 1.4, 0.8); // the kitchen strip of the west, narrow beds
+  across(-48.6, -40.9, 19.8, 73.2, 3.4, 0.9); // the west's beds by the path, in two columns
+  across(-40.1, -32.6, 19.8, 73.2, 3.4, 0.9);
+  // the paint box of the east: long narrow beds up the plan, broken where the paths cross them
+  for (const [t0, t1] of [[19.8, 46.8], [49.4, 60.4], [63, 73.2]]) {
+    rows(10.6, 24.4, t0, t1, 1.5, 0.8);
+    if (t1 < 47) rows(26.8, 46, t0, 26.4, 1.5, 0.8); // (below the east lawn)
+    else rows(26.8, 46, t0, t1, 1.5, 0.8);
+  }
+  across(-48.6, -15.4, 76, 88, 2.2, 0.9); // under the house, west of it
+  across(14, 26, 76, 88, 2.2, 0.9); // and east of it, beside the yard
+  rows(-72, -50.8, 94, 97, 1.6, 0.9); // and a last row behind the barn
+}
+const inRect = (t: number, l: number, [l0, l1, t0, t1]: number[], m = 0) => l > l0 - m && l < l1 + m && t > t0 - m && t < t1 + m;
+/** how far out of a rect, 0 inside */
+const outOf = (t: number, l: number, [l0, l1, t0, t1]: number[]) => {
+  const a = Math.max(0, l0 - l, l - l1), c = Math.max(0, t0 - t, t - t1);
+  return Math.sqrt(a * a + c * c);
+};
+const fadeOut = (d: number, w: number) => Math.max(0, Math.min(1, 1 - d / w));
+const nearest = (t: number, l: number, rects: number[][]) => {
+  let d = Infinity;
+  for (const r of rects) d = Math.min(d, outOf(t, l, r));
+  return d;
+};
+/** The ground of the Clos Normand, as the beds under its strokes take it (sky.ts, createClosBeds): 0…1 each. */
+export const closGround = (x: number, z: number) => {
+  const t = along(x, z), l = aside(x, z);
+  // (the road and the railway too, to the ends of the plan: between the two gardens, the whole width)
+  return inRect(t, l, [-76, 69, AXIS.fence + 0.3, 108]) ? 1 : 0;
+};
+export const closLawn = (x: number, z: number) => {
+  const t = along(x, z), l = aside(x, z);
+  return inRect(t, l, CLOS.all, 2) ? fadeOut(nearest(t, l, CLOS.lawns), 0.5) : 0;
+};
+export const closEarth = (x: number, z: number) => {
+  const t = along(x, z), l = aside(x, z);
+  return inRect(t, l, CLOS.all, 2) ? fadeOut(nearest(t, l, CLOS.beds) - 0.15, 0.4) : 0;
+};
+export const closPath = (x: number, z: number) => {
+  const t = along(x, z), l = aside(x, z);
+  if (t > AXIS.road[0] - 0.3 && t < AXIS.road[1] + 0.3 && l > -76 && l < 69) return t < AXIS.road[0] || t > AXIS.road[1] ? 0.6 : 1; // the road
+  return inRect(t, l, CLOS.all, 2) ? fadeOut(nearest(t, l, CLOS.paths), 0.8) : 0;
+};
+/** Where you can walk in the Clos Normand: its paths, its lawns. */
+const closWalk = (t: number, l: number) => inRect(t, l, CLOS.all) && (CLOS.paths.some((r) => inRect(t, l, r, 0.3)) || CLOS.lawns.some((r) => inRect(t, l, r, -0.5)));
+/** The ground of the water garden, its land between the water and the fence, as a bed under its strokes
+ * (sky.ts, createGroundBed): where nothing is laid it was bare, the dark under the sky. Not the water, and
+ * not round his pond, which is his canvas. */
+export const gardenGround = (x: number, z: number) => {
+  const t = along(x, z), l = aside(x, z);
+  if (t > AXIS.fence + 0.3 || Math.abs(l) > 76) return 0;
+  if (x > -20 && x < 16 && z > -1.6 && z < 24 && t < 0) return 0; // (up from the bridge's foot: ground)
+  return onEastWater(x, z) ? 0 : 1;
+};
+export const GARDEN_BOUNDS = (() => {
+  const xs = EAST_POND.map((p) => p[0]), zs = EAST_POND.map((p) => p[1]);
+  const c = [at(AXIS.fence, -77), at(AXIS.fence, 77), at(-10, -77), at(-10, 77)];
+  return [Math.min(...xs, ...c.map((p) => p[0])) - 12, Math.max(...xs, ...c.map((p) => p[0])) + 12, Math.min(...zs, ...c.map((p) => p[2])) - 12, Math.max(...zs, ...c.map((p) => p[2])) + 12];
+})();
+export const CLOS_BOUNDS = (() => {
+  const c = [at(AXIS.fence, -77), at(AXIS.fence, 70), at(109, -77), at(109, 70)];
+  return [Math.min(...c.map((p) => p[0])), Math.max(...c.map((p) => p[0])), Math.min(...c.map((p) => p[2])), Math.max(...c.map((p) => p[2]))];
+})();
+/** The bounds of that water, x0 x1 z0 z1 (for its bed, main.ts). */
+export const EAST_BOUNDS = [Math.min(...EAST_POND.map((p) => p[0])) - 1, Math.max(...EAST_POND.map((p) => p[0])) + 1, Math.min(...EAST_POND.map((p) => p[1])) - 1, Math.max(...EAST_POND.map((p) => p[1])) + 1];
+/** Within `d` of that water. */
+const nearEastWater = (x: number, z: number, d: number) =>
+  onEastWater(x, z) || onEastWater(x + d, z) || onEastWater(x - d, z) || onEastWater(x, z + d) || onEastWater(x, z - d);
+/** How far into the east of the pond (0 round the pond he painted, 1 past it): beyond the bridge and its wall of leaves. */
+const eastOf = (x: number, z: number) => ss(-z, 7, 11) * (1 - ss(along(x, z), 5.5, 7)); // (the north shore path comes to 5 m up the axis)
+/** His pond, inside its wall of leaves: the east paints none of it. */
+const inPocket = (x: number, z: number) => Math.hypot(x, z - 4) < 9.6 && z < 8.4;
+/** The land round the end of his pond, left of it and behind him: a lawn, open. */
+const between = (x: number, z: number) => ((z >= 8.4 && x < 14) || (x <= -9.8 && x > -18)) && z > -6 && z < 24 && along(x, z) < 5.5;
+/** On the way to the house, or beside it: no trees of the east there. */
+const onWay = (x: number, z: number) => {
+  const t = along(x, z);
+  return t > -1 && t < 20 && Math.abs(aside(x, z)) < 7;
+};
+
+function east(b: Brush) {
+  const r = b.rand;
+  b.vary = 1;
+  b.gain = 1.2;
+  b.year = () => EAST_YEAR;
+  b.dabbing = null;
+  b.fromCanvas = null;
+  b.curl = null;
+  b.hole = null;
+  // how many strokes a square metre takes: they are drawn larger the further from where he stood (as in axis)
+  const COVER = (1 + 1.7 * ss(EAST_YEAR, 0, 1)) * (1 + 1.3 * ss(EAST_YEAR, 0, 1));
+  // (round where he stood the marks would be laid a quarter of their size, and sixteen times as many: here, out
+  // of his picture, no smaller than this, and laid that much larger)
+  const NEAR = 0.7, grown = (p: V3) => Math.max(1, NEAR / scaleAt(p));
+  const per = (p: V3, len: number, wid: number, coats: number) => {
+    const c = Math.min(1.6, Math.max(NEAR, scaleAt(p)));
+    return coats / (len * wid * 1.4 * b.gain * b.gain * c * c * COVER);
+  };
+  const up = (): V3 => [(r() - 0.5) * 0.6, 1, (r() - 0.5) * 0.3];
+  const toEye = (p: V3): V3 => [VANTAGE.eye[0] - p[0], 0, VANTAGE.eye[2] - p[2]];
+  const X0 = -22, X1 = 56, Z0 = -90, Z1 = 30, CELL = 2;
+  const parts: Record<string, number> = {};
+  let counted = b.n;
+  const tally = (name: string) => { parts[name] = (parts[name] ?? 0) + b.n - counted; counted = b.n; };
+  const lit = (x: number, z: number, y = 0) => fbm(x * 0.21 + 40, z * 0.21 + y * 0.3);
+
+  // ---- his water out past where it is laid from the canvas (water): on the right at his feet it opens out
+  // wide toward him, below the reeds, and ended there in the bare ground. Laid as his is, in the canvas's
+  // colours from the nearest of it, in the year of his bank. (Here, and not in water(): what is laid there
+  // keeps its place in the run of random numbers, and so the canvas stroke for stroke what it was.)
+  b.year = (p) => pondYear(p[2]);
+  b.group = GROUP.water;
+  b.kind = KIND.water;
+  for (let i = 0; i < 90000; i++) {
+    const z = 3.5 + r() * (WATER.z1 + 0.15 - 3.5), x0 = bankX(-1, z), x1 = bankX(1, z);
+    const x = x0 + r() * (x1 - x0);
+    const [u, v] = onCanvas(x, z);
+    if (u > LAID.U0 && u < LAID.U1 && v > LAID.V0 && v < LAID.V1) continue; // (laid already)
+    const p: V3 = [x, 0, z];
+    const f = dist(p) / VANTAGE.eye[1];
+    const seen = painted(Math.min(1, Math.max(0, u)), Math.min(1, Math.max(0, v)));
+    const column = fbm(x * 0.9 + 3, z * 0.3) * 0.7 + fbm(x * 0.3, z * 0.8 + 11) * 0.3;
+    let c = column < 0.42 ? mix(P.waterDark, P.waterMid, column / 0.42) : mix(P.waterMid, P.waterLight, Math.min(1, (column - 0.42) / 0.45));
+    if (seen) c = mix(c, seen[0], 0.55);
+    // (under the reeds of the bank, the dark of them)
+    const under = Math.exp(-Math.min(x1 - x, x - x0, WATER.z1 + 0.15 - z) / 0.6);
+    c = mix(c, P.deepGreen, 0.6 * under);
+    if (r() < 0.14) { b.dab(p, toEye(p), pick(r(), [P.deepGreen, 0.45], [P.waterDark, 0.75], [P.darkViolet, 1]), P.waterDark, 0.22 * f, 0.15, GROUND, REFLECTION, 0.01); continue; }
+    b.dab(p, toEye(p), c, r() < 0.5 ? mix(c, P.waterYellow, 0.2) : mix(c, P.waterTeal, 0.3), (0.06 + r() * 0.05) * f, 0.05, COLOUR, REFLECTION, 0.012);
+  }
+  b.year = () => EAST_YEAR;
+
+  // ---- the ground, cell by cell: water, the path, grass
+  for (let cx = X0; cx < X1; cx += CELL) for (let cz = Z0; cz < Z1; cz += CELL) {
+    const mid: V3 = [cx + CELL / 2, 0, cz + CELL / 2];
+    const pathD = toPath(mid[0], mid[2]);
+    const wet = [[0, 0], [1, 0], [0, 1], [1, 1], [0.5, 0.5]].some(([u, v]) => onEastWater(cx + u * CELL, cz + v * CELL));
+    if (pathD > 20 && !wet) continue;
+    if (!wet && (inPocket(mid[0], mid[2]) || along(mid[0], mid[2]) > 6.5)) continue; // his pond, and the way to the house
+    // water (its bed under it, sky.ts: what shows between)
+    b.group = GROUP.water;
+    b.kind = KIND.eastWater;
+    tally('ground');
+    for (let i = 0, n = CELL * CELL * per(mid, 0.08, 0.05, 1.4); i < n; i++) {
+      const x = cx + r() * CELL, z = cz + r() * CELL;
+      if (!onEastWater(x, z)) continue;
+      const p: V3 = [x, 0, z];
+      const shore = toShore(x, z);
+      // what the water holds: under its banks the trees, dark; out in it the sky
+      const column = fbm(x * 0.9 + 3, z * 0.12) * 0.7 + fbm(x * 0.3, z * 0.5 + 11) * 0.3;
+      const dark = Math.exp(-shore / 3.5);
+      // laid for his eye, as round his pond: drawn out as far as the water is foreshortened from there, so that
+      // laid again for yours (stroke.vert.glsl) a mark is as long as it is here and not a sliver
+      const f = dist(p) / VANTAGE.eye[1];
+      if (r() < 0.14 + 0.2 * dark) { b.dab(p, toEye(p), pick(r(), [P.deepGreen, 0.45], [P.waterDark, 0.75], [P.darkViolet, 1]), P.waterDark, 0.22 * f, 0.15, GROUND, REFLECTION, 0.01); continue; }
+      let c = column < 0.45 ? mix(P.waterDark, P.waterMid, column / 0.45) : mix(P.waterMid, P.waterLight, Math.min(1, (column - 0.45) / 0.4));
+      c = mix(c, P.deepGreen, 0.6 * dark);
+      if (r() < 0.25 * (1 - dark)) c = mix(P.waterBlue, P.cloud, r() * 0.7); // the sky in it
+      b.dab(p, toEye(p), c, r() < 0.5 ? mix(c, P.waterYellow, 0.2) : mix(c, P.waterTeal, 0.3), (0.06 + r() * 0.05) * f, 0.05, COLOUR, REFLECTION, 0.012);
+    }
+    tally('water');
+    // the pads: islands out from the banks, open water down the middle. Green and blue-green rafts here, in
+    // long flat smears: the pale ones of 1899 on the blue read as flowers
+    b.group = GROUP.pads;
+    b.kind = KIND.eastPads;
+    for (let i = 0, n = CELL * CELL * per(mid, 0.12, 0.02, 1.4); i < n; i++) {
+      const x = cx + r() * CELL, z = cz + r() * CELL;
+      if (!onEastWater(x, z)) continue;
+      const shore = toShore(x, z);
+      const island = fbm(x * 0.32 + 7, z * 0.2 + 3) * 0.7 + noise(x * 1.1, z * 0.8 + 5) * 0.3 - 0.47 + 0.2 * Math.exp(-(((shore - 3) / 2.5) ** 2));
+      if (island < 0 || r() > island * 6) continue;
+      const tone = fbm(x * 0.15 + 20, z * 0.15) + (r() - 0.5) * 0.3;
+      const base = pick(tone, [P.padGreen, 0.4], [P.emerald, 0.55], [P.padTeal, 0.75], [P.yellowGreen, 0.88], [P.mint, 1]);
+      // (not laid flat: from the path the water is seen along, and a flat pad is a line. A short level mark that
+      // faces you is what he put down for a pad seen from the bank, made smaller the further from where he stood
+      // it is, which would draw it larger)
+      const len = (0.22 + r() * 0.18) * 10 / Math.max(10, dist([x, 0, z]));
+      if (r() < 0.5) b.dab([x, 0.015, z + 0.03], [1, 0, (r() - 0.5) * 0.1], mix(P.deepGreen, P.darkViolet, r()), P.waterDark, len, len * 0.22, COLOUR, 0, 0.004);
+      for (let k = 0; k < 2; k++) {
+        const c = mix(base, r() < 0.25 ? P.mint : P.leafLight, r() * 0.4);
+        b.dab([x + (r() - 0.5) * 0.08, 0.03 + k * 0.012, z - k * 0.02], [1, 0, (r() - 0.5) * 0.1], k ? mix(c, P.yellowGreen, 0.3) : c, mix(base, P.teal, 0.4), len * (0.7 + r() * 0.5), len * 0.2, DETAIL, 0, 0.004);
+      }
+      // and a flower now and then where they are thick
+      // (a mark that stands up is drawn larger the further it is from where he stood: a flower out here is laid
+      // that much smaller, to be a flower's size)
+      if (island > 0.12 && r() < 0.008) {
+        const c = pick(r(), [P.white, 0.45], [P.pink, 0.85], [P.rose, 1]), k = 10 / Math.max(10, dist([x, 0, z]));
+        for (let d = 0; d < 5; d++) {
+          const a = r() * 6.283;
+          b.dab([x + Math.cos(a) * 0.05, 0.05 + Math.sin(a) * 0.03, z], [Math.cos(a + 1.57), Math.sin(a + 1.57), 0], mix(c, P.white, d ? 0 : 0.6), P.pink, 0.05 * k, 0.035 * k, LIGHT);
+        }
+      }
+    }
+    tally('pads');
+    // the path, and the grass of the banks
+    b.group = GROUP.banks;
+    b.kind = KIND.eastLawn;
+    for (let i = 0, n = CELL * CELL * per(mid, 0.2, 0.05, 1.8); i < n; i++) {
+      const x = cx + r() * CELL, z = cz + r() * CELL;
+      if (onEastWater(x, z) || inPocket(x, z) || along(x, z) > 6.5) continue;
+      const d = between(x, z) ? Math.min(toPath(x, z), 6) : toPath(x, z);
+      if (d > 20) continue;
+      if (d > 12) {
+        // past the banks, under the trees: only the dark they stand in, in big marks
+        if (r() < 0.12) b.dab([x, 0.06, z], [(r() - 0.5), 0, (r() - 0.5)], pick(r(), [P.deepGreen, 0.4], [P.leafDark, 0.7], [P.darkViolet, 0.85], [P.umber, 1]), P.leafDark, 0.45, 0.3, GROUND, 1);
+        continue;
+      }
+      const sun = lit(x, z);
+      if (d < 1.0) continue; // the path: its bed, smudged sand (sky.ts, createPathBed)
+      const p: V3 = [x, 0.1 + r() * 0.12, z], g = grown(p);
+      if (r() < 0.1) { b.dab([x, 0.08, z], up(), pick(r(), [P.deepGreen, 0.55], [P.grassDark, 0.8], [P.umber, 1]), P.leafDark, 0.3 * g, 0.16 * g, GROUND, 0, 0.006); continue; }
+      const k = fbm(x * 0.7, z * 0.9 + 20);
+      const c = sun > 0.6 ? mix(P.grassMid, P.grassBright, k) : k < 0.6 ? mix(P.grassDark, P.grassMid, k / 0.6) : mix(P.grassMid, P.yellowGreen, (k - 0.6) / 0.4);
+      b.dab(p, up(), c, r() < 0.3 ? P.emerald : P.leafLight, (0.16 + r() * 0.06) * g, 0.045 * g, COLOUR, 0, 0.008);
+    }
+  }
+
+  tally('ground');
+  // ---- reeds and irises along the banks (not under the wall of leaves, where it runs on into his)
+  b.group = GROUP.banks;
+  b.kind = KIND.eastReeds;
+  for (let i = 0; i < EAST_POND.length; i++) {
+    const [ax, az] = EAST_POND[i], [bx, bz] = EAST_POND[(i + 1) % EAST_POND.length];
+    const len = Math.hypot(bx - ax, bz - az);
+    for (let s = 0; s < len; s += 1.6 + r() * 2.4) {
+      const k = s / len, x = ax + (bx - ax) * k, z = az + (bz - az) * k;
+      if (Math.hypot(x, z - 4) < 10.5 || r() < 0.35) continue;
+      const tall = 0.5 + r() * 0.9;
+      clump(b, [x, 0.05, z], tall, 0.6 + r() * 0.5, Math.round(10 + 14 * tall), P.grassDark, r() < 0.5 ? P.grassBright : P.teal, 0.25);
+      if (r() < 0.25) for (let d = 0; d < 6; d++) b.dab([x + (r() - 0.5) * 0.4, tall * 0.8 + r() * 0.2, z + (r() - 0.5) * 0.4], up(), pick(r(), [P.violet, 0.5], [P.darkViolet, 0.75], [P.iris, 1]), P.violet, 0.05, 0.035, LIGHT);
+    }
+  }
+
+  tally('reeds');
+  // ---- the footbridge at the far end: green, like his (the plan has five more like it on the stream)
+  b.group = GROUP.bridge;
+  b.kind = KIND.eastBridge;
+  {
+    const [[ax, az], [bx, bz]] = EAST_BRIDGE;
+    const len = Math.hypot(bx - ax, bz - az), ux = (bx - ax) / len, uz = (bz - az) / len, nx = -uz, nz = ux;
+    for (let i = 0, n = len * 900; i < n; i++) {
+      const s = r() * len, w = (r() - 0.5) * 1.6, part = r();
+      const x = ax + ux * s + nx * w, z = az + uz * s + nz * w;
+      if (part < 0.5) b.dab([x, 0.32, z], [nx, 0, nz], mix(P.bridge, P.bridgeUnder, r() * 0.5), P.bridgeShade, 0.12, 0.04, COLOUR, 0, 0.002);
+      else {
+        const side = r() < 0.5 ? -0.8 : 0.8, y = 0.35 + (r() < 0.5 ? 0.85 : 0.45) + (r() - 0.5) * 0.04;
+        const post = r() < 0.2;
+        b.dab([ax + ux * s + nx * side, post ? 0.35 + r() * 0.9 : y, az + uz * s + nz * side], post ? [0, 1, 0] : [ux, 0, uz], pick(r(), [P.bridge, 0.5], [P.bridgeLight, 0.8], [P.bridgeShade, 1]), P.bridgeLilac, 0.12, 0.025, DETAIL, 0, 0.002);
+      }
+    }
+  }
+
+  tally('bridge');
+  b.kind = KIND.eastTrees;
+  // ---- trees: a mass round a point, its dark inside it, lit from above and the south-west
+  const mass = (c: V3, rx: number, ry: number, rz: number, weep = 0, big = 1) => {
+    const was = b.group;
+    b.group = nextMass++;
+    const n = 9 * Math.max(rx, rz) * ry * per(c, 0.1 * big, 0.022 * big, 1.0);
+    for (let i = 0; i < n; i++) {
+      const a = r() * 6.283, v = r() * 2 - 1, w = Math.sqrt(1 - v * v), q = 0.75 + r() * 0.25;
+      const p: V3 = [c[0] + Math.cos(a) * w * rx * q, c[1] + v * ry * q, c[2] + Math.sin(a) * w * rz * q];
+      if (p[1] < 0.1) continue;
+      if (r() < 0.14) { b.dab([c[0] + (p[0] - c[0]) * 0.5, c[1] + (p[1] - c[1]) * 0.5, c[2] + (p[2] - c[2]) * 0.5], up(), under(r()), P.leafDark, 0.3, 0.18, GROUND, 0, 0.006); continue; }
+      const sun = 0.5 + 0.5 * v - 0.25 * Math.sin(a) + (lit(p[0], p[2], p[1]) - 0.5);
+      const col = sun > 0.75 ? pick(r(), [P.leafLight, 0.4], [P.yellowGreen, 0.7], [P.sap, 0.9], [P.lemon, 1]) : sun > 0.4 ? pick(r(), [P.leafMid, 0.45], [P.emerald, 0.7], [P.sap, 0.85], [P.teal, 1]) : pick(r(), [P.leafDark, 0.45], [P.deepGreen, 0.7], [P.blueGrey, 0.85], [P.darkViolet, 1]);
+      // a weeping one hangs: its strokes run down
+      const t: V3 = weep > 0 && r() < weep ? [(r() - 0.5) * 0.2, -1, (r() - 0.5) * 0.2] : [-Math.sin(a) + (r() - 0.5) * 0.6, (r() - 0.5) * 0.8, Math.cos(a) + (r() - 0.5) * 0.6];
+      b.dab(p, t, col, mix(col, P.leafDark, 0.3), (weep > 0 ? 0.16 : 0.1) * big, 0.022 * big, r() < 0.3 ? DETAIL : COLOUR, 0, 0.01);
+    }
+    b.group = was;
+  };
+  const trunk = (x: number, z: number, high: number) => {
+    for (let i = 0, n = high * 0.4 * per([x, 1, z], 0.25, 0.06, 3); i < n; i++) b.dab([x + (r() - 0.5) * 0.35, r() * high, z + (r() - 0.5) * 0.35], [0, 1, 0], pick(r(), [P.umber, 0.5], [P.maroon, 0.8], [P.darkViolet, 1]), P.russet, 0.25, 0.06, COLOUR);
+  };
+  // round the outside of the loop, a wall of trees: the garden's own, then the road's and the meadow's
+  for (let i = 0; i < LOOP.length; i++) {
+    const [ax, az] = LOOP[i], [bx, bz] = LOOP[(i + 1) % LOOP.length];
+    const len = Math.hypot(bx - ax, bz - az), ux = (bx - ax) / len, uz = (bz - az) / len;
+    for (let s = 0; s < len; s += 5 + r() * 4) {
+      const k = s / len, px = ax + (bx - ax) * k, pz = az + (bz - az) * k;
+      // outward: away from the water (the loop is the other way round on the plan: try both, keep the dry one)
+      for (const side of [-1, 1]) for (const row of [0, 1]) {
+        // two rows: the near one on stems, the far one bigger and taller, with bushes under it, so that the
+        // view ends in leaves and not in the sky between stems
+        const off = row ? 9 + r() * 5 : 3.5 + r() * 3.5, x = px - uz * side * off, z = pz + ux * side * off;
+        if (inPoly(LOOP, x, z) || toLoop(x, z) < 2.8) continue;
+        if (along(x, z) > AXIS.fence - 1.5) continue; // (not over the fence: the road is walked now, and the Clos has its own)
+        if (between(x, z) || inPocket(x, z) || onWay(x, z) || toWest(x, z) < 2.8 || nearEastWater(x, z, 1.5)) continue; // (the lawn round his pond stays open, the way up is clear, and none stand in the water)
+        const rad = row ? 3.6 + r() * 2.4 : 2.2 + r() * 1.8, high = row ? 6 + r() * 6 : 3.5 + r() * 3.5;
+        if (!row || r() < 0.3) trunk(x, z, high * 0.6);
+        // (seen from the path and no nearer: the far row in marks twice the size, the near one half again)
+        mass([x, high, z], rad, rad * (0.8 + r() * 0.5), rad, 0, row ? 2 : 1.5);
+        if (row) mass([x + (r() - 0.5) * 3, rad * 0.5 + 0.4, z + (r() - 0.5) * 3], rad * 0.9, rad * 0.6, rad * 0.9, 0, 2);
+      }
+    }
+  }
+  // and outside the path round the west end, behind where he stood: the same, away from his pond
+  for (let i = 0; i < WEST.length - 1; i++) {
+    const [ax, az] = WEST[i], [bx, bz] = WEST[i + 1];
+    const len = Math.hypot(bx - ax, bz - az), ux = (bx - ax) / len, uz = (bz - az) / len;
+    for (let s = 0; s < len; s += 5 + r() * 4) {
+      const k = s / len, px = ax + (bx - ax) * k, pz = az + (bz - az) * k;
+      const side = -uz * px + ux * (pz - 4) > 0 ? 1 : -1; // (the side away from the middle of his pond)
+      for (const row of [0, 1]) {
+        const off = row ? 9 + r() * 5 : 3.5 + r() * 3.5, x = px - uz * side * off, z = pz + ux * side * off;
+        if (toPath(x, z) < 2.8 || Math.hypot(x, z - 4) < 12 || onWay(x, z) || nearEastWater(x, z, 1.5) || along(x, z) > AXIS.fence - 1.5) continue;
+        const rad = row ? 3.6 + r() * 2.4 : 2.2 + r() * 1.8, high = row ? 6 + r() * 6 : 3.5 + r() * 3.5;
+        if (!row || r() < 0.3) trunk(x, z, high * 0.6);
+        mass([x, high, z], rad, rad * (0.8 + r() * 0.5), rad, 0, row ? 2 : 1.5);
+        if (row) mass([x + (r() - 0.5) * 3, rad * 0.5 + 0.4, z + (r() - 0.5) * 3], rad * 0.9, rad * 0.6, rad * 0.9, 0, 2);
+      }
+    }
+  }
+  // on the banks between the path and the water: willows that hang over it, and bushes
+  for (let i = 0; i < LOOP.length; i++) {
+    const [ax, az] = LOOP[i];
+    if (r() < 0.45) continue;
+    for (let tries = 0; tries < 6; tries++) {
+      const x = ax + (r() - 0.5) * 8, z = az + (r() - 0.5) * 8;
+      if (!inPoly(LOOP, x, z) || inPocket(x, z) || onWay(x, z) || nearEastWater(x, z, 0.5) || toLoop(x, z) < 2.2) continue;
+      if (r() < 0.45) {
+        const high = 5 + r() * 3;
+        trunk(x, z, high);
+        mass([x, high - 1, z], 3, 3.2, 3, 0.7);
+      } else mass([x, 0.9, z], 1.2 + r(), 0.9, 1.2 + r());
+      break;
+    }
+  }
+  // outside the wall of leaves round the pond he painted (foliage): it is painted to be seen from in it, and
+  // from the far end of the water its back was a block of the dark under the leaves. Tall trees round it.
+  for (let a = -0.95; a <= 0.05; a += 0.16 + r() * 0.06) {
+    const R = 12.5 + r() * 2.5, x = Math.sin(a) * R, z = 4 - Math.cos(a) * R;
+    if (toLoop(x, z) < 3.5 || onWay(x, z) || nearEastWater(x, z, 1)) continue;
+    const high = 9 + r() * 5, rad = 3.5 + r() * 1.5;
+    mass([x, high, z], rad, rad * 1.1, rad, 0, 2.5);
+    mass([x + (r() - 0.5) * 2, high * 0.45, z + (r() - 0.5) * 2], rad * 0.9, rad * 0.7, rad * 0.9, 0, 2.5);
+  }
+  tally('trees');
+  if (import.meta.env.DEV) console.info('east', JSON.stringify(parts));
+  b.year = (p) => pondYear(p[2]);
+  b.gain = 1;
+  b.kind = -1;
 }
 
 export function paintGarden(seed = 1899): Strokes {
   const b = new Brush(seed);
   const tally: Record<string, number> = {};
-  for (const [name, paint] of Object.entries({ foliage, banks, water, bridge, axis })) {
+  for (const [name, paint] of Object.entries({ foliage, banks, water, bridge, east, axis })) {
     const before = b.n;
     // the way out of the pond, to the north: a gap in the trees and the bank. It is outside the canvas.
-    b.hole = name === 'foliage' || name === 'banks' ? gap : null;
+    b.hole = name === 'foliage' ? (p) => gap(p) || opened(p) : name === 'banks' ? gap : null;
     b.group = { foliage: GROUP.trees, banks: GROUP.banks, water: GROUP.water, bridge: GROUP.bridge, axis: GROUP.way }[name] ?? 0;
     paint(b);
     tally[name] = b.n - before;
@@ -1479,11 +2259,11 @@ const aimed = (from: V3, to: V3, fov: number, aspect: number) => {
   return canvasCam(from, Math.atan2(-d[0], -d[2]), Math.atan2(d[1], Math.hypot(d[0], d[2])), fov, aspect);
 };
 /** The yaw that looks up the axis, toward the house. */
-export const AXIS_YAW = -Math.PI / 2 - TURN;
+export const AXIS_YAW = Math.PI / 2 - TURN;
 const CAMS: Record<string, Cam> = {
-  // Weeping Willow, 1918–19: just past the fence, under the ropes of the first willow, looking back at its
-  // trunk toward the pond (the timeline's station)
-  willow: aimed(at(8.4, -2.3, 1.5), at(4.6, -2.3, 3.0), 50, 3600 / 2991),
+  // Weeping Willow, 1918–19: on the north shore, under the ropes of the first willow, looking back at its trunk
+  // toward the water (the timeline's station)
+  willow: aimed(WILLOW_EYE, [WILLOWS[0].x, 3.0, WILLOWS[0].z], 50, 3600 / 2991),
   // Path under the Rose Arches, 1920–22: from in the allée, down it
   arches: canvasCam(at(30, 0, 1.5), AXIS_YAW, 0.05, 50, 2839 / 2998),
   // The Artist's House Seen from the Rose Garden: from HOUSE_STAND (main.ts)
@@ -1497,6 +2277,8 @@ function fromCanvas(name: string, p: V3, k: number): CanvasMark | null {
   const u = 0.5 + (d[0] * c.right[0] + d[1] * c.right[1] + d[2] * c.right[2]) / z / c.tanH / 2;
   const v = 0.5 - (d[0] * c.up[0] + d[1] * c.up[1] + d[2] * c.up[2]) / z / c.tanV / 2;
   if (u < 0.02 || u > 0.98 || v < 0.02 || v > 0.98) return null; // (not the very edge: the frame and the wall are in the photographs)
+  // (and going from it toward the edge: a mark just in and one just out were a straight cut through a crown)
+  k *= ss(Math.min(u, 1 - u, v, 1 - v), 0.02, 0.14);
   const x = Math.min(g.w - 1, Math.floor(u * g.w)), y = Math.min(g.h - 1, Math.floor(v * g.h));
   const o = (y * g.w + x) * 8, px = g.px;
   const th = (px[o + 6] / 255) * Math.PI;
@@ -1517,6 +2299,7 @@ export function placeOf(x: number, z: number): Place {
   if (onDeck(x, z)) return { name: 'The Japanese bridge', canvas: null, at: 'bridge' };
   const t = along(x, z), l = Math.abs(aside(x, z));
   const out = t > 6 ? 1 : ss(t, 0.5, 5) * (1 - ss(l, 2, 5));
+  if (eastOf(x, z) > 0.5) return { name: 'The water-lily pond', canvas: 'Water Lilies, 1903–08', at: 'water' };
   if (out < 0.4) {
     // the water is in the colours of 1899 at his bank, of the Nymphéas from 1903 on, nearer the bridge
     if (z > 6.5) return { name: 'His bank', canvas: 'The Japanese Footbridge, 1899', at: 'bank' };

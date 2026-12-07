@@ -154,6 +154,49 @@
       ],
       "port": 5129,
       "url": "http://localhost:5129"
+    },
+    {
+      "name": "25-claude",
+      "runtimeExecutable": "env",
+      "runtimeArgs": [
+        "HTTP=1",
+        "pnpm",
+        "-C",
+        "25",
+        "dev",
+        "--port",
+        "5225"
+      ],
+      "port": 5225,
+      "url": "http://localhost:5225"
+    },
+    {
+      "name": "25-claude-https",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": [
+        "-C",
+        "25",
+        "dev",
+        "--port",
+        "5325"
+      ],
+      "port": 5325,
+      "url": "https://localhost:5325"
+    },
+    {
+      "name": "17-soda",
+      "runtimeExecutable": "env",
+      "runtimeArgs": [
+        "HTTP=1",
+        "pnpm",
+        "-C",
+        "17",
+        "dev",
+        "--port",
+        "5217"
+      ],
+      "port": 5217,
+      "url": "http://localhost:5217"
     }
   ]
 }

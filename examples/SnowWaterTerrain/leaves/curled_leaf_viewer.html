@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Curled Leaf — Relightable Light Transfer Viewer</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;background:#121614;color:#e3ebe5;font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+  main{max-width:1120px;margin:auto;padding:24px 20px 36px}
+  header{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:14px}
+  h1{font:600 clamp(22px,3vw,30px)/1.15 Georgia,serif;letter-spacing:-.02em;margin:0}
+  .sub{color:#9eb0a3;font-size:13px}
+  .stage{position:relative;border:1px solid #2b3630;border-radius:6px;overflow:hidden;background:#0d100f}
+  canvas{width:100%;aspect-ratio:4/3;display:block;cursor:grab;touch-action:none}
+  canvas:active{cursor:grabbing}
+  .bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;margin-top:12px;padding:12px 14px;background:#19201d;border:1px solid #2b3630;border-radius:6px}
+  .modes{display:flex;flex-wrap:wrap;gap:6px}
+  button,select{font:inherit;font-size:13px;color:#e3ebe5;background:#242e29;border:1px solid #415249;border-radius:4px;padding:6px 11px;cursor:pointer}
+  button:hover,select:hover{border-color:#6ea37c}
+  button.active{background:#2d5a3b;border-color:#74c287;color:#f3fff6;font-weight:600}
+  label{display:inline-flex;align-items:center;gap:7px;font-size:13px;color:#c3d3c7}
+  input[type=range]{accent-color:#6bc07e;width:128px}
+  output{font-variant-numeric:tabular-nums;color:#9dc4a6;min-width:44px;display:inline-block}
+  #status{margin-left:auto;font-size:12px;color:#8fa695;font-variant-numeric:tabular-nums}
+  #error{margin-top:10px;color:#ffb4a2;white-space:pre-wrap;font-family:ui-monospace,monospace;font-size:13px}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>11 · Curled Leaf — Relightable Light Transfer</h1>
+    <span class="sub">Standalone WebGL2 · <code>leaves/lib/11_curled_leaf.glsl</code> · Drag to orbit, wheel to zoom</span>
+  </header>
+
+  <div class="stage">
+    <canvas id="view" width="960" height="720" aria-label="Curled leaf WebGL2 render"></canvas>
+  </div>
+
+  <div class="bar">
+    <div class="modes" id="transportModes" role="group" aria-label="Transport mode">
+      <button data-mode="0" class="active">Transfer reconstruction</button>
+      <button data-mode="1">Direct-only</button>
+      <button data-mode="2">Indirect-only</button>
+      <button data-mode="3">Reference</button>
+    </div>
+
+    <label>Lighting
+      <select id="lightMode">
+        <option value="0" selected>Rotating lamp (3.0 s)</option>
+        <option value="2">Grazing (φ = 1.85)</option>
+        <option value="3">Backlit (φ = π)</option>
+        <option value="1">Neutral grayscale</option>
+      </select>
+    </label>
+
+    <label>Camera
+      <select id="camMode">
+        <option value="0" selected>Hero 3/4 fold</option>
+        <option value="1">Macro 2.5× crease</option>
+      </select>
+    </label>
+
+    <button id="playBtn">Pause</button>
+    <button id="resetBtn">Reset view</button>
+    <button id="saveBtn">Save PNG</button>
+    <span id="status">Loading shader…</span>
+  </div>
+
+  <div class="bar">
+    <label>Lamp phase (s)
+      <input id="timeSlider" type="range" min="0" max="3" step="0.02" value="1.20">
+      <output id="timeOut">1.20</output>
+    </label>
+    <label>Unfurl (<code>uOpen</code>)
+      <input id="openSlider" type="range" min="0" max="1" step="0.01" value="0.00">
+      <output id="openOut">0.00</output>
+    </label>
+    <label>Resolution
+      <select id="resSelect">
+        <option value="640x480">640 × 480</option>
+        <option value="960x720" selected>960 × 720</option>
+        <option value="1200x900">1200 × 900</option>
+      </select>
+    </label>
+  </div>
+
+  <div id="error" role="alert"></div>
+</main>
+
+<script>
+const canvas = document.getElementById('view');
+const gl = canvas.getContext('webgl2', { antialias: false, preserveDrawingBuffer: true });
+const statusEl = document.getElementById('status');
+const errorEl = document.getElementById('error');
+
+const state = {
+  transportMode: 0,
+  lightMode: 0,
+  camMode: 0,
+  time: 1.2,
+  open: 0.0,
+  playing: true,
+  customCam: false,
+  yaw: -0.263,
+  pitch: 0.725,
+  dist: 3.16,
+  target: [0.0, 0.14, -0.02],
+  lastTs: 0,
+  emaMs: 0,
+};
+
+const VS_SRC = `#version 300 es
+in vec2 aPos;
+void main() { gl_Position = vec4(aPos, 0.0, 1.0); }`;
+
+let prog = null;
+let locs = {};
+
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(s);
+    gl.deleteShader(s);
+    throw new Error(log);
+  }
+  return s;
+}
+
+async function init() {
+  if (!gl) {
+    errorEl.textContent = 'WebGL2 context unavailable.';
+    return;
+  }
+  try {
+    const resp = await fetch('lib/11_curled_leaf.glsl');
+    if (!resp.ok) throw new Error(`HTTP ${resp.status} loading lib/11_curled_leaf.glsl (serve repo via local HTTP server).`);
+    const fragSrc = await resp.text();
+    const vs = compile(gl.VERTEX_SHADER, VS_SRC);
+    const fs = compile(gl.FRAGMENT_SHADER, fragSrc);
+    prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(prog));
+    }
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    const aPos = gl.getAttribLocation(prog, 'aPos');
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+    for (const name of ['uResolution', 'uTime', 'uOpen', 'uLightMode', 'uCamMode', 'uTransportMode', 'uLightDir', 'uCamPos', 'uCamTarget']) {
+      locs[name] = gl.getUniformLocation(prog, name);
+    }
+
+    // Apply URL query parameters if provided (e.g. ?mode=2&light=0&t=1.2)
+    const params = new URLSearchParams(location.search);
+    if (params.has('mode')) setTransportMode(Number(params.get('mode')));
+    if (params.has('light')) { state.lightMode = Number(params.get('light')); document.getElementById('lightMode').value = String(state.lightMode); }
+    if (params.has('cam')) { state.camMode = Number(params.get('cam')); document.getElementById('camMode').value = String(state.camMode); }
+    if (params.has('t')) { state.time = Number(params.get('t')); state.playing = false; document.getElementById('playBtn').textContent = 'Play'; }
+    if (params.has('open')) { state.open = Number(params.get('open')); document.getElementById('openSlider').value = String(state.open); document.getElementById('openOut').value = state.open.toFixed(2); }
+
+    window.VIEWER_READY = true;
+    window.setViewerState = (patch) => {
+      if (patch.transportMode !== undefined) setTransportMode(patch.transportMode);
+      if (patch.lightMode !== undefined) { state.lightMode = patch.lightMode; document.getElementById('lightMode').value = String(state.lightMode); }
+      if (patch.camMode !== undefined) { state.camMode = patch.camMode; state.customCam = false; document.getElementById('camMode').value = String(state.camMode); }
+      if (patch.time !== undefined) state.time = patch.time;
+      if (patch.open !== undefined) state.open = patch.open;
+      if (patch.playing !== undefined) { state.playing = patch.playing; document.getElementById('playBtn').textContent = state.playing ? 'Pause' : 'Play'; }
+      drawFrame();
+    };
+
+    requestAnimationFrame(tick);
+  } catch (err) {
+    errorEl.textContent = String(err);
+    statusEl.textContent = 'Error';
+  }
+}
+
+function drawFrame() {
+  if (!prog) return;
+  const t0 = performance.now();
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.useProgram(prog);
+  gl.uniform2f(locs.uResolution, canvas.width, canvas.height);
+  gl.uniform1f(locs.uTime, state.time);
+  gl.uniform1f(locs.uOpen, state.open);
+  gl.uniform1i(locs.uLightMode, state.lightMode);
+  gl.uniform1i(locs.uCamMode, state.camMode);
+  gl.uniform1i(locs.uTransportMode, state.transportMode);
+  gl.uniform3f(locs.uLightDir, 0.0, 0.0, 0.0);
+
+  if (state.customCam) {
+    const cp = Math.cos(state.pitch);
+    const cx = state.target[0] + state.dist * cp * Math.sin(state.yaw);
+    const cy = state.target[1] + state.dist * Math.sin(state.pitch);
+    const cz = state.target[2] + state.dist * cp * Math.cos(state.yaw);
+    gl.uniform3f(locs.uCamPos, cx, cy, cz);
+    gl.uniform3f(locs.uCamTarget, state.target[0], state.target[1], state.target[2]);
+  } else {
+    gl.uniform3f(locs.uCamPos, 0.0, 0.0, 0.0);
+    gl.uniform3f(locs.uCamTarget, 0.0, 0.0, 0.0);
+  }
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const dt = performance.now() - t0;
+  state.emaMs = state.emaMs ? (0.85 * state.emaMs + 0.15 * dt) : dt;
+
+  document.getElementById('timeSlider').value = (state.time % 3.0).toFixed(2);
+  document.getElementById('timeOut').value = (state.time % 3.0).toFixed(2);
+  const modeNames = ['Transfer (SH-2)', 'Direct-only', 'Indirect-only', 'Reference'];
+  statusEl.textContent = `${modeNames[state.transportMode]} · ${canvas.width}×${canvas.height} · ${state.emaMs.toFixed(1)} ms`;
+}
+
+function tick(ts) {
+  if (state.lastTs && state.playing && state.lightMode === 0) {
+    const dt = Math.min((ts - state.lastTs) * 0.001, 0.1);
+    state.time = (state.time + dt) % 3.0;
+  }
+  state.lastTs = ts;
+  drawFrame();
+  requestAnimationFrame(tick);
+}
+
+function setTransportMode(m) {
+  state.transportMode = m;
+  for (const btn of document.querySelectorAll('#transportModes button')) {
+    btn.classList.toggle('active', Number(btn.dataset.mode) === m);
+  }
+}
+
+document.getElementById('transportModes').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-mode]');
+  if (!btn) return;
+  setTransportMode(Number(btn.dataset.mode));
+  drawFrame();
+});
+document.getElementById('lightMode').addEventListener('change', (e) => {
+  state.lightMode = Number(e.target.value);
+  drawFrame();
+});
+document.getElementById('camMode').addEventListener('change', (e) => {
+  state.camMode = Number(e.target.value);
+  state.customCam = false;
+  drawFrame();
+});
+document.getElementById('playBtn').addEventListener('click', (e) => {
+  state.playing = !state.playing;
+  e.target.textContent = state.playing ? 'Pause' : 'Play';
+});
+document.getElementById('resetBtn').addEventListener('click', () => {
+  state.customCam = false;
+  state.yaw = -0.263;
+  state.pitch = 0.725;
+  state.dist = 3.16;
+  state.time = 1.2;
+  state.open = 0.0;
+  state.lightMode = 0;
+  state.camMode = 0;
+  document.getElementById('lightMode').value = '0';
+  document.getElementById('camMode').value = '0';
+  document.getElementById('openSlider').value = '0';
+  document.getElementById('openOut').value = '0.00';
+  setTransportMode(0);
+  drawFrame();
+});
+document.getElementById('saveBtn').addEventListener('click', () => {
+  drawFrame();
+  const a = document.createElement('a');
+  a.download = `curled_leaf_mode${state.transportMode}.png`;
+  a.href = canvas.toDataURL('image/png');
+  a.click();
+});
+document.getElementById('timeSlider').addEventListener('input', (e) => {
+  state.time = Number(e.target.value);
+  state.playing = false;
+  document.getElementById('playBtn').textContent = 'Play';
+  drawFrame();
+});
+document.getElementById('openSlider').addEventListener('input', (e) => {
+  state.open = Number(e.target.value);
+  document.getElementById('openOut').value = state.open.toFixed(2);
+  drawFrame();
+});
+document.getElementById('resSelect').addEventListener('change', (e) => {
+  const [w, h] = e.target.value.split('x').map(Number);
+  canvas.width = w;
+  canvas.height = h;
+  drawFrame();
+});
+
+// Pointer orbit & wheel zoom
+let dragging = false, px = 0, py = 0;
+canvas.addEventListener('pointerdown', (e) => {
+  dragging = true; px = e.clientX; py = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (!dragging) return;
+  state.customCam = true;
+  state.yaw -= (e.clientX - px) * 0.008;
+  state.pitch = Math.max(-1.25, Math.min(1.42, state.pitch + (e.clientY - py) * 0.008));
+  px = e.clientX; py = e.clientY;
+  drawFrame();
+});
+canvas.addEventListener('pointerup', () => { dragging = false; });
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  state.customCam = true;
+  state.dist = Math.max(0.9, Math.min(6.0, state.dist * (1.0 + e.deltaY * 0.0012)));
+  drawFrame();
+}, { passive: false });
+
+init();
+</script>
+</body>
+</html>

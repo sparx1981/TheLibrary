@@ -1,3770 +1,1354 @@
-import './style.css';
-import {
-  Vec3,
-  Quat,
-  add3,
-  cross3,
-  dot3,
-  len3,
-  mat4Invert,
-  mat4LookAt,
-  mat4Mul,
-  mat4Perspective,
-  mulberry32,
-  norm3,
-  qConj,
-  qFromAxisAngle,
-  qIdentity,
-  qMul,
-  qNorm,
-  qRotate,
-  qSlerp,
-  scale3,
-  sub3,
-} from './math';
-import {
-  Plane,
-  Poly,
-  ShatterShard,
-  intersectPolyPlane,
-  makeCrystalPoly,
-  makeInitialBlock,
-  polyPlanes,
-  shatterPoly,
-  splitPoly,
-  triangulateBombPoly,
-  triangulateCracks,
-  triangulatePoly,
-  triangulateShards,
-  triangulateSurfaceCracks,
-} from './poly';
-import { CARVE_PRESETS, CarveId, CarvePlan, buildCarvePlan } from './carve';
-import { GEM_BLACK, GEM_COLORS, GEM_SPLINTER_COLORS, GEM_TEXT_COLORS, LevelPlan, MAX_LEVEL, ThrowSpec, buildLevel } from './levels';
-import { PALETTES, samplePaletteColor } from './palettes';
-import { CutPieceUpload, GpuEngine, MAX_CUT_SLOTS, MAX_SHARDS, SplinterSpawn } from './gpu';
+// 02 Shatter. Panes of 8 mm glass, one behind the other, and a gun.
+//
+// Two parts. First the cracks: each bullet grows a web from its impact (cracks.ts), drawn as the crack surfaces
+// inside the glass. Then what the web has cut loose is cut into shards along those same cracks (shards.ts), a
+// worker simulates their fall with rigid bodies as it is shown (sim.worker.ts) and the page draws each frame.
+import { CRACKS, Pane, rng32, type Impact } from './cracks';
+import { defaults, mountPanel, setValue } from './settings';
+import { buildShardsSteps, limitHulls, mergeSets, type ShardSet } from './shards';
+import { Renderer, lookAt, perspective } from './render';
 import { Sound } from './audio';
-import type { BakeRequest, BakeResponse, ChildShardBakeInput, ShardBakeInput, StaticObstacleInput } from './sim.worker';
-import SimWorker from './sim.worker?worker';
+import type { FramesMessage, SimConfig, SimRequest } from './sim.worker';
 
-const qs = new URLSearchParams(location.search);
-const CLEAN = qs.has('clean');
-const DEBUG = qs.has('debug') || location.hash === '#debug' || import.meta.env.DEV;
-if (CLEAN) document.documentElement.classList.add('clean');
+const params = new URLSearchParams(location.search);
+// ?clean: no page furniture, the scene alone (screengrabs, clips)
+if (params.has('clean')) document.body.classList.add('clean');
 
-const BLOCK_SIZE = 0.56;
-const CRYSTAL_SIZE = 0.36;
-const HALF_SIZE: Vec3 = [BLOCK_SIZE * 0.5, BLOCK_SIZE * 0.54, BLOCK_SIZE * 0.5];
-const CRYSTAL_HALF_SIZE: Vec3 = [CRYSTAL_SIZE * 0.5, CRYSTAL_SIZE * 0.54, CRYSTAL_SIZE * 0.5];
-const PEDESTAL_CENTER: Vec3 = [0.0, 0.52, 0.0];
-const ORIG_BLOCK_VOL = BLOCK_SIZE * BLOCK_SIZE * BLOCK_SIZE * 1.08;
-const TOSS_GRAVITY = 2.60;
-const CHUNK_GRAVITY = 4.20;
-const ENABLE_CRACKLE = false;
-const EXPLODE_ON_GROUND = true;
-
-// Adaptive perf budgets so Safari iOS / mobile stays silky 60fps with bounded GPU & JS memory!
-const IS_MOBILE =
-  /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) ||
-  (navigator.maxTouchPoints > 1 && window.innerWidth <= 1024);
-const MAX_DPR = IS_MOBILE ? 1.5 : 2;
-const SPLINTER_CAP = IS_MOBILE ? 768 : 4096;
-const SPLINTER_SCALE = IS_MOBILE ? 0.35 : 1.0;
-const CAUSTIC_RES = IS_MOBILE ? 512 : 1024;
-const MAX_SHARD_BATCHES = IS_MOBILE ? 8 : 18;
-const MAX_FLOOR_OBSTACLES = IS_MOBILE ? 36 : 96;
-const EMPTY_F32 = new Float32Array(0);
-
-// Studio camera: smoothly pulls back & levels framing in Toss mode for pure below-up leaps & juggling room
-const PEDESTAL_CAM_EYE: Vec3 = [0.0, 0.96, 2.22];
-const PEDESTAL_CAM_TARGET: Vec3 = [0.0, 0.40, 0.0];
-const TOSS_CAM_EYE: Vec3 = [0.0, 0.88, 2.72];
-const TOSS_CAM_TARGET: Vec3 = [0.0, 0.56, 0.0];
-let camEye: Vec3 = [...PEDESTAL_CAM_EYE] as Vec3;
-let camTarget: Vec3 = [...PEDESTAL_CAM_TARGET] as Vec3;
-const CAM_FOV = (38 * Math.PI) / 180;
-
-// Key studio light: upper-left-front for rich coloured floor caustics
-const LIGHT_DIR: Vec3 = norm3([-0.50, 0.84, 0.34]);
-
-const cfg = {
-  ior: 1.56,
-  dispersion: 0.062,
-  causticStrength: 1.35,
-  shardCount: IS_MOBILE ? 36 : 72,
-  explodeForce: 2.35,
-  crackDuration: 0.36,
-  exposure: 1.06,
-  /** Endless advancing studio floor: -1 = shards glide away into the horizon & dissolve, +1 = glide toward/under camera, 0 = static (?scroll=-1|1|0). */
-  floorScrollDir: qs.get('scroll') === '1' ? 1 : qs.get('scroll') === '0' ? 0 : -1,
-  floorScrollSpeed: 0.44,
-};
-
-interface PendingChunk {
-  cutPoly: Poly;
-  shards: ShatterShard[];
-  localPushDir: Vec3;
-  worldPos: Vec3;
-  worldVel: Vec3;
-  ballistic: boolean;
-}
-
-interface PendingCut {
-  chunks: PendingChunk[];
-  flatShards: ShatterShard[];
-  parentChunkIdx: number[];
-  crackElapsed: number;
-  crackDur: number;
-  cutQuat: Quat;
-  cutAngVel: Vec3;
-  ballistic: boolean;
-  shattering: boolean;
-  bakeId: number;
-}
-
-interface ActiveScatter {
-  baseShardId: number;
-  numShards: number;
-  fps: number;
-  numFrames: number;
-  frames: Float32Array;
-  contacts: Float32Array;
-  nextContact: number;
-  elapsed: number;
-  scrollZ: number;
-  settled: boolean;
-  silent?: boolean;
-  gemId: number;
-  shards: ShatterShard[];
-}
-
-interface FallingChunk {
-  slotIdx: number;
-  cutPoly: Poly;
-  worldPos: Vec3;
-  worldVel: Vec3;
-  quat: Quat;
-  angVel: Vec3;
-  targetShards: number;
-  gemId: number;
-  bakeStarted: boolean;
-  bakeId: number;
-  flatShards: ShatterShard[];
-  parentShards: ShatterShard[];
-  bakedResp: BakeResponse | null;
-  hitGroundWaiting: boolean;
-  detonated: boolean;
-  silent?: boolean;
-}
-
-interface FlyingCrystal {
-  id: number;
-  slotIdx: number;
-  poly: Poly;
-  startVol: number;
-  pos: Vec3;
-  vel: Vec3;
-  quat: Quat;
-  angVel: Vec3;
-  gravity: number;
-  poisoned: boolean;
-  gemId: number;
-  slices: number;
-  lastSlicedAt: number;
-  swipeEntered: boolean;
-  swipeDist: number;
-  enterX: number;
-  enterY: number;
-}
-
-interface FloatingCallout {
-  x: number;
-  y: number;
-  text: string;
-  sub?: string;
-  color: string;
-  age: number;
-  maxAge: number;
-  emphasis: boolean;
-}
-
-interface TrailPoint {
-  x: number;
-  y: number;
-  t: number; // ms
-  inGlass: boolean;
-}
-
-const canvas = document.getElementById('c') as HTMLCanvasElement;
-const trailCanvas = document.getElementById('trail') as HTMLCanvasElement;
-const trailCtx = trailCanvas.getContext('2d')!;
-const hudEl = document.getElementById('hud') as HTMLDivElement;
-const hudLevelEl = document.getElementById('hud-level') as HTMLElement;
-const hudScoreEl = document.getElementById('hud-score') as HTMLElement;
-const hudBestEl = document.getElementById('hud-best') as HTMLElement;
-const bannerEl = document.getElementById('banner') as HTMLButtonElement;
-const bannerTitleEl = bannerEl.querySelector('.banner-title') as HTMLElement;
-const bannerJpEl = bannerEl.querySelector('.banner-jp') as HTMLElement;
-const soundBtn = document.getElementById('sound') as HTMLButtonElement;
-const pauseBtn = document.getElementById('pause') as HTMLButtonElement;
-const fatalEl = document.getElementById('fatal') as HTMLDivElement;
-
-const TRACK_OVERRIDE = qs.get('track');
-const AUDIO_BASE = `${import.meta.env.BASE_URL}audio/`;
-const MUSIC_INTRO_BED = `${AUDIO_BASE}synth-intro.mp3`; // Intro / Replay: calm sunlit FM shimmer & Juno pads
-const MUSIC_JP_BEDS = [
-  `${AUDIO_BASE}jp-01.mp3`,      // Levels 1–7: playful sunny Japanese arcade/puzzle synth & marimba loop
-  `${AUDIO_BASE}jp-02.mp3`,      // Levels 8–15: crisp sparkling Japanese marimba/vibraphone variation
-] as const;
-const MUSIC_PLAY_BEDS = [
-  `${AUDIO_BASE}synth-play.mp3`, // Higher-level vintage crystalline synth bed
-  `${AUDIO_BASE}bed-03.mp3`,     // Lush expansive CS-80/Juno vintage synth chords
-] as const;
-const MUSIC_SWELL_LAYERS = [
-  `${AUDIO_BASE}synth-arp.mp3`,  // Level 15+ milestone: buoyant 110 BPM liquid Buchla/modular synth cascades
-] as const;
-const MUSIC_AMBIENT_LAYERS = [
-  `${AUDIO_BASE}glass-amb.mp3`,  // Level 5+ milestone: bowed crystal glass harp shimmer
-] as const;
-const MUSIC_MELODY_LAYERS = [
-  `${AUDIO_BASE}mel-01.mp3`,     // Level 5+: sparse crystalline vintage synth bell tones
-  `${AUDIO_BASE}lead-01.mp3`,    // Level 20+ milestone: iconic soaring vintage analog synth lead
-] as const;
-
-interface MusicChapter {
-  bed: string;
-  swell: string | null;
-  swellGain: number;
-  ambient: string | null;
-  ambientGain: number;
-  melodyPool: readonly string[];
-  /** Signature melody introduced right when entering this 5-level milestone (triggers instant recognition!) */
-  entryMelody: string | null;
-  melodyGain: number;
-  melodyChance: number;
-}
-
-/**
- * Expanding milestone arc spanning Levels 1..100+ (then every +25 beyond 100):
- *  - Intro / Replay: synth-intro (pure FM shimmer & Juno pads)
- *  - Lv 1–7:    synth-play + soft Buchla cascades (synth-arp)
- *  - Lv 8–15:   + bowed glass shimmer (glass-amb) & sparse crystal synth bells (mel-01)
- *  - Lv 16–30:  Bed swaps exclusively to lush CS-80/Juno chords (bed-03) + cascades + glass shimmer
- *  - Lv 31–50:  + iconic soaring nostalgic vintage synth lead (lead-01) over synth-play + bright cascades
- *  - Lv 51–75:  Cathedral bed-03 + bright Buchla cascades + soaring lead + crystal shimmer
- *  - Lv 76–100: High-altitude radiant FM ascent (synth-intro bed + peak cascades + lead + shimmer)
- *  - Lv 101+:   Rotates cleanly every 25 levels across all peak vintage synth chapters!
- */
-const MUSIC_MILESTONE_STARTS = [1, 8, 16, 31, 51, 76, 101] as const;
-
-function getMusicMilestoneIndex(lv: number): number {
-  const n = Math.max(1, Math.floor(lv));
-  if (n >= 101) return 6 + Math.floor((n - 101) / 25);
-  for (let i = MUSIC_MILESTONE_STARTS.length - 1; i >= 0; i--) {
-    if (n >= MUSIC_MILESTONE_STARTS[i]) return i;
-  }
-  return 0;
-}
-
-function isMusicMilestoneLevel(lv: number): boolean {
-  if (lv <= 1) return false;
-  if (lv > 101) return (lv - 101) % 25 === 0;
-  return (MUSIC_MILESTONE_STARTS as readonly number[]).includes(lv);
-}
-
-function getMusicChapterForLevel(lv: number): MusicChapter {
-  const milestone = getMusicMilestoneIndex(lv);
-  const bedOverride =
-    TRACK_OVERRIDE === '1'
-      ? MUSIC_INTRO_BED
-      : TRACK_OVERRIDE === 'jp1'
-        ? MUSIC_JP_BEDS[0]
-        : TRACK_OVERRIDE === 'jp2'
-          ? MUSIC_JP_BEDS[1]
-          : TRACK_OVERRIDE === '2'
-            ? MUSIC_PLAY_BEDS[0]
-            : TRACK_OVERRIDE === '3'
-              ? MUSIC_PLAY_BEDS[1]
-              : null;
-
-  if (milestone === 0) {
-    // Lv 1–7: playful instrumental Japanese puzzle-arcade loop (clean solo groove — no clashing overlays)
-    return {
-      bed: bedOverride ?? MUSIC_JP_BEDS[0],
-      swell: null,
-      swellGain: 0,
-      ambient: null,
-      ambientGain: 0,
-      melodyPool: [],
-      entryMelody: null,
-      melodyGain: 0,
-      melodyChance: 0,
-    };
-  }
-  if (milestone === 1) {
-    // Lv 8–15: second playful Japanese marimba/vibraphone game groove
-    return {
-      bed: bedOverride ?? MUSIC_JP_BEDS[1],
-      swell: null,
-      swellGain: 0,
-      ambient: null,
-      ambientGain: 0,
-      melodyPool: [],
-      entryMelody: null,
-      melodyGain: 0,
-      melodyChance: 0,
-    };
-  }
-  if (milestone === 2) {
-    // Lv 16–30: exclusive bed swap to lush CS-80/Juno chords + sparkling Buchla runs & crystal shimmer
-    return {
-      bed: bedOverride ?? MUSIC_PLAY_BEDS[1],
-      swell: MUSIC_SWELL_LAYERS[0],
-      swellGain: 0.50,
-      ambient: MUSIC_AMBIENT_LAYERS[0],
-      ambientGain: 0.42,
-      melodyPool: [MUSIC_MELODY_LAYERS[0]],
-      entryMelody: MUSIC_MELODY_LAYERS[0],
-      melodyGain: 0.48,
-      melodyChance: 0.70,
-    };
-  }
-  if (milestone === 3) {
-    // Lv 31–50: iconic soaring nostalgic vintage synth lead enters over buoyant modular cascades!
-    return {
-      bed: bedOverride ?? MUSIC_PLAY_BEDS[0],
-      swell: MUSIC_SWELL_LAYERS[0],
-      swellGain: 0.54,
-      ambient: MUSIC_AMBIENT_LAYERS[0],
-      ambientGain: 0.40,
-      melodyPool: MUSIC_MELODY_LAYERS,
-      entryMelody: MUSIC_MELODY_LAYERS[1],
-      melodyGain: 0.54,
-      melodyChance: 0.74,
-    };
-  }
-  if (milestone === 4) {
-    // Lv 51–75: cathedral CS-80 chords + bright Buchla cascades + soaring lead + shimmer
-    return {
-      bed: bedOverride ?? MUSIC_PLAY_BEDS[1],
-      swell: MUSIC_SWELL_LAYERS[0],
-      swellGain: 0.58,
-      ambient: MUSIC_AMBIENT_LAYERS[0],
-      ambientGain: 0.44,
-      melodyPool: MUSIC_MELODY_LAYERS,
-      entryMelody: MUSIC_MELODY_LAYERS[1],
-      melodyGain: 0.56,
-      melodyChance: 0.78,
-    };
-  }
-  if (milestone === 5) {
-    // Lv 76–100: high-altitude radiant FM shimmer bed + peak Buchla cascades + soaring lead
-    return {
-      bed: bedOverride ?? MUSIC_INTRO_BED,
-      swell: MUSIC_SWELL_LAYERS[0],
-      swellGain: 0.62,
-      ambient: MUSIC_AMBIENT_LAYERS[0],
-      ambientGain: 0.46,
-      melodyPool: MUSIC_MELODY_LAYERS,
-      entryMelody: MUSIC_MELODY_LAYERS[1],
-      melodyGain: 0.58,
-      melodyChance: 0.82,
-    };
-  }
-  // Lv 101+ (rotates cleanly every 25 levels across all peak vintage synth beds)
-  const highCycle = [MUSIC_PLAY_BEDS[1], MUSIC_PLAY_BEDS[0], MUSIC_INTRO_BED] as const;
-  const cycleBed = highCycle[(milestone - 6) % highCycle.length];
-  return {
-    bed: bedOverride ?? cycleBed,
-    swell: MUSIC_SWELL_LAYERS[0],
-    swellGain: 0.62,
-    ambient: MUSIC_AMBIENT_LAYERS[0],
-    ambientGain: 0.44,
-    melodyPool: MUSIC_MELODY_LAYERS,
-    entryMelody: MUSIC_MELODY_LAYERS[1],
-    melodyGain: 0.58,
-    melodyChance: 0.82,
-  };
-}
-
+const canvas = document.querySelector<HTMLCanvasElement>('#c')!;
+const hint = document.querySelector<HTMLElement>('#hint')!;
+const simBar = document.querySelector<HTMLElement>('#sim')!;
+const simFill = simBar.querySelector<HTMLElement>('i')!;
+const simText = simBar.querySelector<HTMLElement>('span')!;
+let simLabel = '';
+const renderer = new Renderer(canvas);
 const sound = new Sound();
-let musicPreloaded = false;
-let lastMusicMilestone = -1;
-let ambientTimer = 18.0;
-let melodyTimer = 16.0;
-let lastMelodyUrl: string | null = null;
+// (a type-only import above: a value from the worker's file would pull Rapier into the page as well)
+const CONTACT = 7, SPLIT = 5; // floats per contact, and per shard that broke again, as sim.worker.ts writes them
+const worker = new Worker(new URL('./sim.worker.ts', import.meta.url), { type: 'module' });
 
-function ensureMusicStemsPreloaded() {
-  if (musicPreloaded) return;
-  musicPreloaded = true;
-  for (const url of [
-    MUSIC_INTRO_BED,
-    ...MUSIC_JP_BEDS,
-    ...MUSIC_PLAY_BEDS,
-    ...MUSIC_SWELL_LAYERS,
-    ...MUSIC_AMBIENT_LAYERS,
-    ...MUSIC_MELODY_LAYERS,
-  ]) {
-    sound.preloadMusicTrack(url);
+// every number the workbench can turn (?debug): the scene at once, cracks from the next bullet, the sim from the next break
+const V = defaults();
+let settled = false; // the page is up: before that there is no pane to prepare anything for
+function applyLook() {
+  const L = renderer.look;
+  for (const k of Object.keys(L) as (keyof typeof L)[]) L[k] = V[k];
+  // two rooms: dark, where the glass, its dust and its glints are what is lit, or a studio with a bright wall behind
+  const studio = V.studio >= 0.5;
+  L.wall *= studio ? 2.4 : 0.1; L.floor *= studio ? 1.5 : 0.5;
+  if (stacked) L.frost = 0; // the coloured panes are clear
+  document.body.classList.toggle('studio', studio);
+}
+function applySettings() {
+  for (const k of Object.keys(CRACKS) as (keyof typeof CRACKS)[]) CRACKS[k] = V[k];
+  CRACKS.hole = V.hole / 1000;
+  applyLook();
+  if (settled) placeTargets();
+  const again = stacked !== V.layered >= 0.5 || (!stacked && (V.panes !== layers.length || Math.abs(V.gap / 100 - gap) > 1e-6));
+  if (settled && (again || layers[layers.length - 1].tempered !== V.temper >= 0.5)) reset(); // another set-up: new panes
+}
+const simCfg = (): SimConfig => ({ pace: V.pace, contacts: V.contacts, gravity: V.gravity, ballDensity: V.ballDensity, pushBack: V.pushBack, pushOut: V.pushOut, reach: V.reach, spin: V.spin, front: V.front, bounce: V.bounce, friction: V.friction, stuck: V.stuck, seconds: V.seconds, again: V.again });
+// the painted panes in the studio's light, as it comes; ?wall is the frosted wall in its dark room
+if (params.has('wall')) V.layered = V.studio = 0;
+else if (params.has('layers')) V.layered = V.studio = 1;
+if (params.has('debug') || params.has('settings') || location.hash === '#debug') mountPanel(V, applySettings);
+
+// Window glass is green in its thickness: what a pane lets through seen from the front, and the colour its edges
+// glow in, go by how thick it is. Plain: 8 mm of it, the whole wall.
+interface Glass { T: number; x0: number; x1: number; h: number; z: number }
+const glassTint = (T: number) => [0.93, 0.975, 0.955].map((c) => Math.pow(c, T / 0.008));
+const glassEdge = (T: number) => [0.004, 0.04, 0.024].map((c) => c * Math.min(1.3, 0.5 + T / 0.016));
+// Or eight clear panes with a painting on each (the colour is in the paint, not the glass), and none of them the
+// whole wall: each has its own place along it (x0 to x1, of the wall's width), its own height (of the wall's),
+// its own thickness and its own depth, `GAP` behind the one before.
+// Those further back are larger, since they are seen smaller. They stand left and right of the middle by
+// turns, so that the eye goes down a kind of avenue, and as seen they overlap in parts: one pane to look
+// through here, three there, five in a few places, and the bare room between and over them. Nearest first.
+const GAP = 0.12; // metres from one pane to the next behind it
+const STACK: Glass[] = [
+  { x0: 0.03, x1: 0.4, h: 0.5, z: 0, T: 0.004 },
+  { x0: 0.63, x1: 0.99, h: 0.72, z: -1 * GAP, T: 0.006 },
+  { x0: 0.28, x1: 0.7, h: 1.05, z: -2 * GAP, T: 0.012 },
+  { x0: -0.18, x1: 0.34, h: 1.3, z: -3 * GAP, T: 0.006 },
+  { x0: 0.68, x1: 1.3, h: 1.15, z: -4 * GAP, T: 0.008 },
+  { x0: 0.18, x1: 0.8, h: 0.78, z: -5 * GAP, T: 0.005 },
+  { x0: -0.5, x1: 0.32, h: 1.7, z: -6 * GAP, T: 0.01 },
+  { x0: 0.58, x1: 1.6, h: 1.6, z: -7 * GAP, T: 0.008 },
+];
+let stacked = false; // the panes standing now are the painted ones
+
+// What is painted on them: vertical bands with waving edges, some coloured, some left bare, so that a pane is
+// not one plain colour. Every pane has its own undulation: fine quick ripples on the thin one in front, broad
+// slow swells on the thick one, something between on the others (four kinds, taken in turn, and each pane
+// its own measure of its kind). And its own family of colours, so that where bands of two panes cross what
+// comes through is a third colour: paint lets through what it does not take, and what two take is gone.
+// Sets of waves that never keep step make a pattern none of them has.
+// One canvas, every pane's painting in its cell of the same grid as the mask; white is bare glass.
+const paint = document.createElement('canvas');
+const PAINTS = [
+  ['#5fd4ee', '#8fc2ff', '#bfeaf7', '#5f9cf0'],
+  ['#ff7fbb', '#ff8f80', '#ffc4da', '#ee62b0'],
+  ['#ffe655', '#ffc866', '#fff3a0', '#c6ec78'],
+  ['#b9a2ff', '#8f8cf0', '#dccfff', '#a678e8'],
+  ['#6fe0b0', '#9be88a', '#c8f5dc', '#48c8a0'],
+  ['#ffa060', '#ff7a66', '#ffd0a8', '#f08840'],
+  ['#ff9ad0', '#e58cf0', '#ffd4ec', '#f070c0'],
+  ['#7fb0ff', '#6fd0e8', '#c4dcff', '#5a8cf0'],
+];
+/** Per pane: how wide a band is, how far its edge swings, how long a wave is, all in metres, and how much later
+ *  each edge is than the one before it (radians): with that the bands swell and pinch as they go up. */
+const WAVES = [
+  { w: 0.062, a: 0.011, l: 0.17, lag: 0.55 },
+  { w: 0.17, a: 0.05, l: 0.62, lag: 0.3 },
+  { w: 0.105, a: 0.026, l: 0.33, lag: -0.42 },
+  { w: 0.135, a: 0.038, l: 0.46, lag: 0.7 },
+];
+function paintPanes() {
+  const rand = rng32(seed ^ 0x51ed);
+  const R = (a: number, b: number) => a + rand() * (b - a);
+  const rows = Math.ceil(layers.length / mcols);
+  const s = Math.min(1280, 4096 / Math.max(mcols, rows)) / Math.max(W, H);
+  const pw = Math.round(W * s), ph = Math.round(H * s);
+  paint.width = pw * mcols; paint.height = ph * rows;
+  const c = paint.getContext('2d')!;
+  c.fillStyle = '#fff'; c.fillRect(0, 0, paint.width, paint.height);
+  for (const L of layers) {
+    const cols = PAINTS[L.i % PAINTS.length], wave = WAVES[L.i % WAVES.length];
+    // (a little of its own from the seed: no two walls wave alike)
+    const w = wave.w * R(0.9, 1.15), a = wave.a * R(0.85, 1.2), l = wave.l * R(0.85, 1.2), p0 = R(0, 6.283);
+    // a slower swell under the wave, so that it is not a ruler's sine
+    const a2 = a * R(0.35, 0.6), l2 = l * R(2.1, 3.2), p2 = R(0, 6.283);
+    const edge = (k: number, y: number) => k * w + a * Math.sin((y / l) * 6.283 + p0 + k * wave.lag) + a2 * Math.sin((y / l2) * 6.283 + p2 + k * 0.17);
+    c.save();
+    const cx = (L.i % mcols) * pw, cy = Math.floor(L.i / mcols) * ph;
+    c.beginPath(); c.rect(cx, cy, pw, ph); c.clip();
+    // metres, y up, as the pane has them
+    const PW = L.pane.W, PH = L.pane.H;
+    c.translate(cx, cy + ph); c.scale(pw / PW, -ph / PH);
+    const steps = 96;
+    let last = -1;
+    for (let k = -2, off = R(0, w); k * w < PW + 3 * w; k++) {
+      // about half the bands are coloured, never two alike side by side: three panes of them must not add up to dark
+      if (rand() < 0.48) { last = -1; continue; }
+      let ci = Math.floor(rand() * cols.length);
+      if (ci === last) ci = (ci + 1) % cols.length;
+      last = ci;
+      c.fillStyle = cols[ci];
+      c.beginPath();
+      for (let i = 0; i <= steps; i++) { const y = (i / steps) * PH; const x = edge(k, y) - off; if (i) c.lineTo(x, y); else c.moveTo(x, y); }
+      for (let i = steps; i >= 0; i--) { const y = (i / steps) * PH; c.lineTo(edge(k + 1, y) - off, y); }
+      c.closePath(); c.fill();
+    }
+    c.restore();
+  }
+  renderer.setPaint(paint);
+}
+const Y0 = 0.03; // and stands in a channel this high
+// The lens. One wall is seen from a little way off through a long lens: flat, like a target. Panes that stand
+// far behind each other are seen from nearer through a wider one, from a little above, so that the far ones are
+// smaller and the floor between them shows. (With `Camera sway` up they slide past each other.)
+const LENS = { wall: { fov: 30, dist: 1.9, at: 0.47, pivot: 0, pitch: 0.04, sway: 1 }, deep: { fov: 46, dist: 1.2, at: 0.36, pivot: -0.9, pitch: 0.17, sway: 3 } };
+let lens = LENS.wall;
+let FOV = (lens.fov * Math.PI) / 180;
+let DIST = lens.dist; // how far the camera stands from the nearest glass
+const EYE_AT = 0.47; // the height the wall's camera looks at: the wall is sized by it
+
+// intact: there is glass to shoot. fallen: no glass is left standing.
+// Falls play on their own whatever the state: a pane can lose pieces while it is being shot.
+type State = 'intact' | 'fallen';
+let state: State = 'intact';
+let seed = Number(params.get('seed')) || (Math.random() * 1e9) | 0;
+let shots = 0;
+
+/** One pane. They stand one behind the other, the first nearest: a bullet goes through all in its way. A pane
+ *  has its own size (pane.W, pane.H) and everything about it is in its own space, x 0…W, y 0…H. */
+interface Layer {
+  i: number;
+  x: number; y: number; // where its lower left corner stands in the world
+  z: number; // where its front stands
+  pane: Pane;
+  standing: boolean;
+  tapes: { ax: number; ay: number; bx: number; by: number; w: number; fell: boolean }[]; // strips across it, in pane space: what is under one stays up
+  tempered: boolean; // it does not crack: the first hit turns all of it to dice
+  maskData: Uint8ClampedArray | null; // its part of the mask as it was when pieces last left: blue is gone
+}
+let layers: Layer[] = [];
+let W = 1.2, H = 0.8; // the size of a pane
+let gap = 0.25; // between two panes
+let blocks: number[][] = []; // what the panes stand in: x0, x1, z0, z1 each
+
+/** What the worker sends back for one request: the frames of one fall, as they come. */
+interface Sim {
+  run: number; count: number; frames: Float32Array[]; contacts: number[]; done: boolean; total: number;
+  left: number; // pieces not at rest yet, where the worker has got to
+  freeAt: Float32Array; // per piece, the frame at which the larger shard it is of breaks again: from then it is on its own
+  splits: number[]; // those breaks, SPLIT floats each: frame, which shard, where
+  parts: Map<number, number[]>; // the pieces of each larger shard
+}
+/** One fall: a set of shards, the frames of its simulation as they come, and where the playback is. Several can play at once. */
+interface Fall {
+  sim: Sim; set: ShardSet; base: number; // id of its first shard in the renderer
+  at: number; // when it starts, on the scene's clock
+  started: boolean; over: boolean;
+  playhead: number; lastHit: number; lastSplit: number; speed: number;
+  near: [number, number, number][]; // where it was hit, for the dust
+}
+const sims = new Map<number, Sim>();
+const falls: Fall[] = [];
+let run = 0;
+let slow = false;
+let held = -1; // a playhead to hold, for stills
+const active = () => falls.some((f) => !f.over);
+
+function simulate(set: ShardSet, req: Pick<SimRequest, 'impacts' | 'balls' | 'standing'>): Sim {
+  const parts = new Map<number, number[]>();
+  set.bodies.forEach((b, i) => { if (b.parent !== undefined && b.group === undefined) { const m = parts.get(b.parent); if (m) m.push(i); else parts.set(b.parent, [i]); } });
+  const sim: Sim = { run: ++run, count: set.count, frames: [], contacts: [], done: false, total: 1, left: set.count, freeAt: new Float32Array(set.count).fill(1e9), splits: [], parts };
+  sims.set(sim.run, sim);
+  worker.postMessage({ type: 'sim', run: sim.run, bodies: set.bodies, blocks, y0: Y0, seed, cfg: simCfg(), zs: layers.map((l) => l.z), ...req } satisfies SimRequest);
+  return sim;
+}
+function dropSim(sim: Sim) {
+  sims.delete(sim.run);
+  if (!sim.done) worker.postMessage({ type: 'cancel', run: sim.run });
+}
+
+let now = 0; // seconds, the clock of the scene
+let flash = 0;
+let recoil = 0;
+let fade = 0;
+let fadeTo = 1;
+let resetAt = -1;
+
+// the mask: holes, crushed glass and what has left, every pane's one under the other
+const mask = document.createElement('canvas');
+const maskCtx = mask.getContext('2d', { willReadFrequently: true })!;
+const mctx = maskCtx;
+const maskDirty: number[][] = []; // the parts drawn on since the renderer last had them (x y w h): sent once a frame, and only they
+let mw = 1, mh = 1; // one pane's part of it, in pixels
+let mcols = 1; // the parts lie in a grid this many wide: with many panes, one column would be too tall a canvas
+
+// glass dust
+const DUST = Renderer.DUST;
+const dPos = new Float32Array(DUST * 4);
+const dVel = new Float32Array(DUST * 3);
+const dLife = new Float32Array(DUST);
+const dWait = new Float32Array(DUST);
+const dDrag = new Float32Array(DUST); // how soon the air stops it: a splinter falls, powder hangs
+let dNext = 0;
+let dUsed = 0;
+// and glass ground to powder: puffs that hang in the air. x, y, z, thickness, radius, seed each
+const HAZE = Renderer.HAZE;
+const hBuf = new Float32Array(HAZE * 6);
+const hVel = new Float32Array(HAZE * 3);
+const hAge = new Float32Array(HAZE), hLife = new Float32Array(HAZE), hSize = new Float32Array(HAZE), hWait = new Float32Array(HAZE);
+let hNext = 0;
+let hUsed = 0;
+
+function newPane() {
+  const aspect = innerWidth / innerHeight;
+  stacked = V.layered >= 0.5;
+  lens = stacked ? LENS.deep : LENS.wall;
+  FOV = (lens.fov * Math.PI) / 180; DIST = lens.dist;
+  // a wall of glass: wider than the view at the distance the camera stands, and taller than its top
+  const tan = Math.tan(FOV / 2);
+  W = Math.min(2.6, 2 * DIST * tan * aspect * 1.1);
+  H = (EYE_AT + DIST * tan) * 1.06 - Y0;
+  seed = (seed * 1664525 + 1013904223) >>> 0;
+  gap = V.gap / 100;
+  const glass: Glass[] = stacked ? STACK : Array.from({ length: Math.round(V.panes) }, (_, i) => ({ T: 0.008, x0: 0, x1: 1, h: 1, z: -i * gap }));
+  layers = glass.map((g, i) => ({ i, x: (g.x0 - 0.5) * W, y: Y0, z: g.z, pane: new Pane((g.x1 - g.x0) * W, g.h * H, g.T, (seed + i * 7919) >>> 0), standing: true, tapes: [], tempered: i === glass.length - 1 && V.temper >= 0.5, maskData: null }));
+  // what they stand in: a channel each, or, when two stand close, one plinth under them all (in the slot
+  // between two channels glass would wedge and never lie still)
+  blocks = layers.some((l, i) => i > 0 && layers[i - 1].z - l.z < 0.1)
+    ? [[Math.min(...layers.map((l) => l.x)) - 0.03, Math.max(...layers.map((l) => l.x + l.pane.W)) + 0.03, Math.min(...layers.map((l) => l.z)) - 0.03, 0.022]]
+    : layers.map((l) => [l.x - 0.03, l.x + l.pane.W + 0.03, l.z - 0.026, l.z + 0.018]);
+  renderer.tints.fill(1); renderer.edges.fill(0);
+  glass.forEach((g, i) => { renderer.tints.set(glassTint(g.T), i * 3); renderer.edges.set(glassEdge(g.T), i * 3); });
+  applyLook();
+  shots = 0;
+  state = 'intact';
+  burst = false; job = null; ready = null; plan = null; pellets.length = 0; pelletHit = false;
+  if (replay.on) setReplay(false);
+  for (const b of [...sims.values()]) dropSim(b);
+  falls.length = 0;
+  mcols = layers.length > 4 ? 2 : 1;
+  const mrows = Math.ceil(layers.length / mcols);
+  const s = Math.min(2048, 4096 / Math.max(mcols, mrows)) / Math.max(W, H);
+  mw = Math.round(W * s); mh = Math.round(H * s);
+  mask.width = mw * mcols; mask.height = mh * mrows;
+  mctx.globalCompositeOperation = 'source-over';
+  mctx.fillStyle = '#000'; mctx.fillRect(0, 0, mask.width, mask.height);
+  renderer.setPanes(layers.map((l) => ({ W: l.pane.W, H: l.pane.H, T: l.pane.T, x: l.x, y: l.y, z: l.z })), blocks, Y0, mcols);
+  renderer.setMask(mask); maskDirty.length = 0;
+  if (stacked) paintPanes(); else renderer.setPaint(null);
+  placeTargets();
+  glassBtn.classList.toggle('tempered', V.temper >= 0.5);
+  stackBtn.classList.toggle('on', stacked);
+  dPos.fill(0); dLife.fill(0); dUsed = 0;
+  hBuf.fill(0); hLife.fill(0); hUsed = 0;
+  setHint();
+}
+
+/** Three targets on the glass: side by side on a wide wall, one over the other on a tall one. */
+function placeTargets() {
+  const wide = W > H * 0.9;
+  const r = stacked ? 0 : Math.min(V.targets / 100, wide ? W * 0.14 : 0.13); // (they must not reach each other; the painted panes have none)
+  for (let i = 0; i < 3; i++) {
+    const k = (i - 1) * 0.29;
+    renderer.targets.set(wide ? [W * (0.5 + k), EYE_AT - Y0 + (i === 1 ? 0.08 : 0.02), r] : [W * 0.5, EYE_AT - Y0 + k * 1.05, r], i * 3);
+  }
+}
+// classic glass, which cracks, or tempered, which goes to dice: a new pane either way
+const glassBtn = document.querySelector<HTMLButtonElement>('#glass')!;
+function toggleGlass() {
+  V.temper = V.temper >= 0.5 ? 0 : 1;
+  setValue('temper', V.temper);
+  modeTag.textContent = V.temper >= 0.5 ? 'Glass: tempered' : 'Glass: classic';
+  modeTag.hidden = false;
+  clearTimeout(modeTimer);
+  modeTimer = window.setTimeout(() => { modeTag.hidden = true; }, 1600);
+  reset();
+}
+glassBtn.addEventListener('click', () => { sound.wake(); toggleGlass(); });
+// the room: dark, or a studio. Nothing about the glass changes
+function toggleLight() {
+  V.studio = V.studio >= 0.5 ? 0 : 1;
+  setValue('studio', V.studio);
+  applyLook();
+  modeTag.textContent = V.studio >= 0.5 ? 'Light: studio' : 'Light: dark';
+  modeTag.hidden = false;
+  clearTimeout(modeTimer);
+  modeTimer = window.setTimeout(() => { modeTag.hidden = true; }, 1600);
+}
+document.querySelector<HTMLButtonElement>('#light')!.addEventListener('click', toggleLight);
+// one wall of frosted glass, or eight clear painted panes standing free, one behind the other: new panes either way
+const stackBtn = document.querySelector<HTMLButtonElement>('#stack')!;
+function toggleStack() {
+  V.layered = V.layered >= 0.5 ? 0 : 1;
+  setValue('layered', V.layered);
+  // (clear glass in a dark room is hardly there: the coloured panes come with the studio's light, L for the dark)
+  if (V.layered >= 0.5 && V.studio < 0.5) { V.studio = 1; setValue('studio', 1); }
+  modeTag.textContent = V.layered >= 0.5 ? 'Glass: painted panes' : 'Glass: frosted';
+  modeTag.hidden = false;
+  clearTimeout(modeTimer);
+  modeTimer = window.setTimeout(() => { modeTag.hidden = true; }, 1600);
+  reset();
+}
+stackBtn.addEventListener('click', () => { sound.wake(); toggleStack(); });
+
+function setHint() {
+  const touch = matchMedia('(pointer: coarse)').matches;
+  hint.textContent =
+    replay.on ? 'Replay'
+    : taping ? (touch ? 'Tape: drag across the glass, or tap' : 'Tape: drag across the glass, or click for one straight across')
+    : state === 'fallen' ? (active() ? 'Hold to slow it down' : touch ? 'Tap for a new pane' : 'Click for a new pane')
+    : shots === 0 ? (touch ? 'Tap the glass to shoot' : 'Click the glass to shoot')
+    : '';
+}
+
+// pane space to the pixels of that pane's part of the mask: every pane has a part of the same size, whatever
+// its own, so a pixel is not as wide as it is high
+const CX = (L: Layer) => (L.i % mcols) * mw, CY = (L: Layer) => Math.floor(L.i / mcols) * mh; // where its part starts
+const LX = (L: Layer, x: number) => (x / L.pane.W) * mw, LY = (L: Layer, y: number) => (1 - y / L.pane.H) * mh; // within its part
+const MX = (L: Layer, x: number) => CX(L) + LX(L, x);
+const MY = (L: Layer, y: number) => CY(L) + LY(L, y);
+/** Where the ray through a point of the page meets a pane, in that pane's own space. */
+function local(L: Layer, px: number, py: number): [number, number] {
+  const p = pick(px, py, L.z);
+  return [p[0] - W / 2 - L.x, p[1] + Y0 - L.y];
+}
+
+/** `crush`: how wide the crushed glass is, as a hole of that radius would have it. A blunt blow crushes and
+ *  leaves no hole. */
+function drawMask(L: Layer, im: Impact, crush = im.r, hole = true, pane = L.pane, mctx = maskCtx, ox = CX(L), oy = CY(L)): number[] | null {
+  mctx.save();
+  mctx.beginPath(); mctx.rect(ox, oy, mw, mh); mctx.clip();
+  // in metres, y up, as the pane has them: a hole is round on the glass, whatever shape its pixels are
+  mctx.translate(ox, oy + mh); mctx.scale(mw / pane.W, -mh / pane.H);
+  mctx.globalCompositeOperation = 'lighter';
+  // crushed glass: dense by the hole, in ragged petals
+  const rand = pane.rand;
+  const petals = 9 + Math.floor(rand() * 6);
+  for (let i = 0; i < petals; i++) {
+    const a = rand() * Math.PI * 2, r = crush * (2 + rand() * rand() * 5.5);
+    const g = mctx.createRadialGradient(im.x, im.y, crush * 0.8, im.x, im.y, r);
+    g.addColorStop(0, 'rgba(0,255,0,0.75)'); g.addColorStop(0.45, 'rgba(0,255,0,0.3)'); g.addColorStop(1, 'rgba(0,255,0,0)');
+    mctx.fillStyle = g;
+    mctx.beginPath(); mctx.moveTo(im.x, im.y);
+    mctx.arc(im.x, im.y, r, a, a + 0.5 + rand() * 1.2);
+    mctx.closePath(); mctx.fill();
+  }
+  // the hole, a little inside its rim so the rim keeps a lip of glass
+  if (hole) {
+    mctx.fillStyle = 'rgb(255,0,0)';
+    mctx.beginPath();
+    im.rim.forEach((n, k) => {
+      const x = im.x + (pane.nx[n] - im.x) * 0.9, y = im.y + (pane.ny[n] - im.y) * 0.9;
+      if (k) mctx.lineTo(x, y); else mctx.moveTo(x, y);
+    });
+    mctx.closePath(); mctx.fill();
+  }
+  mctx.restore();
+  // no more of the mask than this was drawn on: the petals reach 7.5 times the crush, the hole to its rim
+  let reach = crush * 7.5;
+  if (hole) for (const n of im.rim) reach = Math.max(reach, Math.hypot(pane.nx[n] - im.x, pane.ny[n] - im.y));
+  const rx = (reach / pane.W) * mw + 2, ry = (reach / pane.H) * mh + 2;
+  const x0 = Math.max(0, Math.floor(LX(L, im.x) - rx)), x1 = Math.min(mw, Math.ceil(LX(L, im.x) + rx));
+  const y0 = Math.max(0, Math.floor(LY(L, im.y) - ry)), y1 = Math.min(mh, Math.ceil(LY(L, im.y) + ry));
+  if (x1 <= x0 || y1 <= y0) return null;
+  if (mctx === maskCtx) maskDirty.push([ox + x0, oy + y0, x1 - x0, y1 - y0]);
+  return [x0, y0, x1 - x0, y1 - y0]; // (within the pane's part)
+}
+
+function dust(x: number, y: number, z: number, vx: number, vy: number, vz: number, life: number, wait = 0) {
+  const i = dNext; dNext = (dNext + 1) % DUST; dUsed = Math.max(dUsed, i + 1);
+  dPos[i * 4] = x; dPos[i * 4 + 1] = y; dPos[i * 4 + 2] = z; dPos[i * 4 + 3] = 0;
+  dVel[i * 3] = vx; dVel[i * 3 + 1] = vy; dVel[i * 3 + 2] = vz;
+  dLife[i] = life; dWait[i] = wait;
+  const r = Math.random();
+  dDrag[i] = 1.4 + 9 * r * r;
+}
+/** A puff of powder: thrown, stopped by the air within a few tenths of a second, then it hangs, spreads and thins. */
+function haze(x: number, y: number, z: number, vx: number, vy: number, vz: number, life: number, size: number, wait = 0) {
+  const i = hNext; hNext = (hNext + 1) % HAZE; hUsed = Math.max(hUsed, i + 1);
+  hBuf[i * 6] = x; hBuf[i * 6 + 1] = y; hBuf[i * 6 + 2] = z; hBuf[i * 6 + 3] = 0; hBuf[i * 6 + 4] = size; hBuf[i * 6 + 5] = Math.random();
+  hVel[i * 3] = vx; hVel[i * 3 + 1] = vy; hVel[i * 3 + 2] = vz;
+  hAge[i] = 0; hLife[i] = life; hSize[i] = size; hWait[i] = wait;
+}
+function stepHaze(dt: number) {
+  const k = Math.max(0, 1 - 4.5 * dt);
+  for (let i = 0; i < hUsed; i++) {
+    const p = i * 6, v = i * 3;
+    if (hAge[i] >= hLife[i]) { hBuf[p + 3] = 0; continue; }
+    if (hWait[i] > 0) { hWait[i] -= dt; continue; }
+    const age = (hAge[i] += dt), s = hBuf[p + 5] * 40;
+    hVel[v] *= k; hVel[v + 1] *= k; hVel[v + 2] *= k;
+    // once it has stopped it only wanders, and sinks a little
+    hBuf[p] += (hVel[v] + Math.sin(age * 0.6 + s) * 0.018) * dt;
+    hBuf[p + 1] = Math.max(0.02, hBuf[p + 1] + (hVel[v + 1] + Math.sin(age * 0.45 + s * 1.7) * 0.012 - 0.012) * dt);
+    hBuf[p + 2] += (hVel[v + 2] + Math.cos(age * 0.5 + s * 0.6) * 0.018) * dt;
+    const r = hSize[i] * (1 + 2.6 * (1 - Math.exp(-age * 1.3))) + 0.025 * age;
+    hBuf[p + 4] = r;
+    // as it spreads there is less of it in any one place
+    const t = Math.min(1, age / hLife[i]);
+    hBuf[p + 3] = Math.min(1, age / 0.05) * Math.pow(1 - t, 1.4) * 0.6 * Math.pow(hSize[i] / r, 0.5);
+  }
+}
+const gauss = () => (Math.random() + Math.random() + Math.random() + Math.random() - 2) * 1.73;
+
+function stepDust(dt: number) {
+  for (let i = 0; i < dUsed; i++) {
+    if (dLife[i] <= 0) { dPos[i * 4 + 3] = 0; continue; }
+    if (dWait[i] > 0) { dWait[i] -= dt; continue; }
+    const p = i * 4, v = i * 3;
+    dLife[i] -= dt * (dPos[p + 1] <= 0.003 ? 0.1 : 1); // what lies on the floor glitters there a good while
+    const drag = Math.max(0, 1 - dDrag[i] * dt);
+    dVel[v] *= drag; dVel[v + 1] = dVel[v + 1] * drag - 6.5 * dt; dVel[v + 2] *= drag;
+    dPos[p] += dVel[v] * dt; dPos[p + 1] += dVel[v + 1] * dt; dPos[p + 2] += dVel[v + 2] * dt;
+    if (dPos[p + 1] < 0.003) { dPos[p + 1] = 0.003; dVel[v] = dVel[v + 1] = dVel[v + 2] = 0; }
+    dPos[p + 3] = Math.min(1, dLife[i] * 1.5);
   }
 }
 
-function syncIntroMusic(fadeSec = 2.4) {
-  lastMusicMilestone = -1;
-  sound.setMusicLayer('bed', TRACK_OVERRIDE === '2' ? MUSIC_PLAY_BEDS[0] : MUSIC_INTRO_BED, fadeSec, 1.0, false);
-  sound.setMusicLayer('pulse', null, 2.4);
-  sound.setMusicLayer('ambient', MUSIC_AMBIENT_LAYERS[0], 4.8, 0.24, true);
-  sound.setMusicLayer('melody', null, 3.0);
+/** Is there glass of this pane at x, y? Not in a bullet hole, not where pieces left. */
+function glassAt(L: Layer, x: number, y: number) {
+  return L.standing && x >= 0 && y >= 0 && x <= L.pane.W && y <= L.pane.H && !L.pane.inHole(x, y) && !goneAt(L, x, y);
 }
 
-function syncLevelMusic(lv: number, fadeSec = 3.2) {
-  ensureMusicStemsPreloaded();
-  const milestone = getMusicMilestoneIndex(lv);
-  const ch = getMusicChapterForLevel(lv);
-  const enteringNewChapter = milestone !== lastMusicMilestone;
-  lastMusicMilestone = milestone;
+// What is in the hand. A bullet goes through every pane in its way. A load of shot is eight small pellets
+// spread over a hand's width, each through every pane. A sledge is one blunt blow: a star of long cracks and no
+// hole, and it stops at the first pane it meets, so panes one behind the other go one at a time.
+type Tool = 'bullet' | 'shot' | 'sledge';
+const TOOLS: Tool[] = ['bullet', 'shot', 'sledge'];
+let tool: Tool = 'bullet';
 
-  // Exclusive synth bed & milestone tape-strings swell layer
-  sound.setMusicLayer('bed', ch.bed, fadeSec, 1.0, false);
-  sound.setMusicLayer('pulse', ch.swell, ch.swell ? 4.2 : 3.0, ch.swellGain, true);
-
-  if (enteringNewChapter) {
-    // Smooth, recognizable chapter bloom right when crossing a 5-level milestone!
-    sound.setMusicLayer('ambient', ch.ambient, ch.ambient ? 4.2 : 3.0, ch.ambientGain, true);
-    if (ch.entryMelody) {
-      lastMelodyUrl = ch.entryMelody;
-      sound.setMusicLayer('melody', ch.entryMelody, 3.8, ch.melodyGain, false);
+/** One blow to the panes, along the ray through a point of the page and (dx, dy) metres aside on the glass.
+ *  `energy` is how far its cracks run, `share` how much of a bullet's dust it gives. Blunt, it leaves no hole
+ *  and goes no further than the first pane it meets. */
+function strike(px: number, py: number, dx: number, dy: number, energy: number, share: number, blunt: boolean): boolean {
+  let hit = false;
+  for (const L of layers) {
+    const p = local(L, px, py), x = p[0] + dx, y = p[1] + dy;
+    if (!glassAt(L, x, y)) continue; // through a hole, or wide
+    const at = now + L.i * 0.012;
+    if (L.tempered) {
+      // tempered: all of it goes to dice at the first hit; after that a bullet only takes a die with it
+      if (!L.pane.diced) {
+        const res = L.pane.dice(x, y, at, V.dice / 100);
+        renderer.addCracks(L.i, L.pane, res.segs);
+        drawMask(L, res.impact);
+        sound.give(0.01, 0.3);
+      } else {
+        const im = L.pane.punch(x, y, at);
+        if (im) drawMask(L, im);
+      }
     } else {
-      lastMelodyUrl = null;
-      sound.setMusicLayer('melody', null, 3.0);
+      const res = L.pane.shoot(x, y, at, energy, blunt);
+      renderer.addCracks(L.i, L.pane, res.segs);
+      if (blunt) { res.impact.r = 0; drawMask(L, res.impact, 0.016, false); } else drawMask(L, res.impact);
+      for (const t of res.ticks) sound.tick(t - now);
     }
-    ambientTimer = 18 + Math.random() * 11;
-    melodyTimer = 17 + Math.random() * 11;
+    hit = true;
+    job = null; ready = null; plan = null; // (worked out on copies of the panes as they were)
+    puff(L, x, y, share);
+    if (blunt) break;
+  }
+  return hit;
+}
+/** What a blow throws off a pane: splinters, and powder. */
+function puff(L: Layer, x: number, y: number, share: number) {
+  const wx = x + L.x, wy = y + L.y;
+  for (let i = 0; i < (420 * V.dust * share) / layers.length; i++) {
+    const back = Math.random() < 0.72;
+    const sp = back ? 1.5 + Math.random() * Math.random() * 11 : 0.5 + Math.random() * 3.5;
+    const cone = back ? 0.32 : 0.6;
+    dust(wx + gauss() * 0.004, wy + gauss() * 0.004, L.z + (back ? -L.pane.T : 0), gauss() * sp * cone, gauss() * sp * cone + 0.3, back ? -sp : sp, 0.7 + Math.random() * 2.2);
+  }
+  // and the powder: a plume out the back along the bullet's way, a smaller one towards the gun
+  for (let i = 0; i < (16 * V.dust * share) / layers.length; i++) {
+    const back = i % 4 > 0;
+    const sp = back ? 1 + Math.random() * 9 : 0.4 + Math.random() * 2.2;
+    haze(wx, wy, L.z + (back ? -L.pane.T : 0), gauss() * sp * 0.13, gauss() * sp * 0.13 + 0.05, back ? -sp : sp, 3.5 + Math.random() * 4, 0.018 + Math.random() * 0.03, Math.random() * 0.03);
   }
 }
 
-/** Gentle organic breathing within the active 5-level chapter so overlays crossfade naturally without breaking chapter identity! */
-function stepMusicDirector(dt: number) {
-  if (paused || (gamePhase !== 'playing' && gamePhase !== 'cleared')) return;
-  const ch = getMusicChapterForLevel(currentLevel);
-
-  if (ch.ambient) {
-    ambientTimer -= dt;
-    if (ambientTimer <= 0) {
-      ambientTimer = 16 + Math.random() * 12;
-      if (Math.random() < 0.78) {
-        sound.setMusicLayer('ambient', ch.ambient, 4.8, ch.ambientGain * (0.82 + Math.random() * 0.30), true);
-      } else {
-        sound.setMusicLayer('ambient', null, 5.2);
-      }
-    }
-  }
-
-  if (ch.melodyPool.length > 0) {
-    melodyTimer -= dt;
-    if (melodyTimer <= 0) {
-      melodyTimer = 14 + Math.random() * 11;
-      if (Math.random() < ch.melodyChance) {
-        const pool = ch.melodyPool.length > 1 ? ch.melodyPool.filter((u) => u !== lastMelodyUrl) : ch.melodyPool;
-        const pick = pool[Math.floor(Math.random() * pool.length)];
-        lastMelodyUrl = pick;
-        sound.setMusicLayer('melody', pick, 3.8, ch.melodyGain * (0.88 + Math.random() * 0.22), true);
-      } else {
-        sound.setMusicLayer('melody', null, 4.4);
-      }
-    }
-  }
-}
-const gpu = new GpuEngine(canvas, { maxSplinters: SPLINTER_CAP, causticRes: CAUSTIC_RES });
-const worker = new SimWorker();
-
-// State
-let rng = mulberry32(Number(qs.get('seed')) || 202602);
-let paletteIdx = 0;
-let crystalVariant = 0;
-let blockParts: Poly[] = [makeCrystalPoly(CRYSTAL_SIZE, 0)];
-
-// Shape / Letter carving state
-let carveId: CarveId = (qs.get('shape') as CarveId) || 'free';
-let carvePlan: CarvePlan | null = buildCarvePlan(carveId);
-let carveStepIdx = 0;
-
-// Stationary sculptural glass pose with subtle pointer-parallax tilt (locks steady while slashing!)
-const INIT_YAW = -0.34;
-const INIT_PITCH = 0.16;
-let baseQuat: Quat = qNorm(
-  qMul(
-    qFromAxisAngle([1, 0, 0], INIT_PITCH),
-    qFromAxisAngle([0, 1, 0], INIT_YAW),
-  ),
-);
-let mouseQuat: Quat = qIdentity();
-let targetMouseQuat: Quat = qIdentity();
-let blockQuat: Quat = [...baseQuat] as Quat;
-let blockPos: Vec3 = [...PEDESTAL_CENTER] as Vec3;
-let blockVel: Vec3 = [0, 0, 0];
-let blockAngVel: Vec3 = [0, 0, 0];
-
-// 1,000-Level Deterministic Diamond Cutter Game state!
-type GamePhase = 'ready' | 'playing' | 'failing' | 'lost' | 'cleared';
-let tossMode = carveId === 'free' && qs.get('toss') !== '0';
-let currentLevel = Math.max(1, Math.min(MAX_LEVEL, Number(qs.get('level')) || 1));
-let levelPlan: LevelPlan = buildLevel(currentLevel);
-let levelTime = 0;
-let nextThrowIdx = 0;
-let nextWarnIdx = 0;
-let nextPopIdx = 0;
-let gamePhase: GamePhase = 'ready';
-let score = 0;
-let bestScore = (() => {
-  try { return Number(localStorage.getItem('shatter-2026-best') || '0') || 0; } catch { return 0; }
-})();
-let failFreezeTimer = 0;
-let failReason = '';
-let shakeTimer = 0;
-let shakeAmp = 0;
-let failFlash = 0;
-let clearWaitTimer = 0;
-type ClearStage = 'pause' | 'levelup';
-let clearStage: ClearStage = 'pause';
-let clearStageElapsed = 0;
-let replayPending = false;
-let replayDelayTimer = 0;
-
-interface BackdropGem {
-  slotIdx: number;
-  gemId: number;
-  laneX: number;
-  baseY: number;
-  portraitYOffset: number;
-  z: number;
-  bobAmp: number;
-  bobSpeed: number;
-  phase: number;
-  quat: Quat;
-  angVel: Vec3;
-}
-
-interface AttractGem {
-  slotIdx: number;
-  poly: Poly;
-  gemId: number;
-  pos: Vec3;
-  vy: number;
-  swayAmp: number;
-  swaySpeed: number;
-  phase: number;
-  baseX: number;
-  quat: Quat;
-  angVel: Vec3;
-}
-
-let nextCrystalId = 1;
-const flyingCrystals: FlyingCrystal[] = [];
-const backdropGems: BackdropGem[] = [];
-const attractGems: AttractGem[] = [];
-let attractSpawnTimer = 0;
-const callouts: FloatingCallout[] = [];
-let hitStopTimer = 0;
-
-// Fruit Ninja scoring: same-direction combo accumulator (3+ gems = +N bonus) + Blitz streak!
-let strokeDirX = 0;
-let strokeDirY = 0;
-let lastSwooshAt = -99999;
-let lastSwooshDirX = 0;
-let lastPointerMoveAt = 0;
-let swooshAccumDist = 0;
-let strokeMultiCount = 0;
-let strokeLastHitAt = -99999;
-let strokeLastPos: Vec3 = [0, 0.7, 0];
-let strokeLastGemId = 2;
-const strokeHitIds = new Set<number>();
-let blitzTier = 0;
-let lastComboAt = -99999;
-const BLITZ_BONUS = [0, 5, 10, 15, 20, 30] as const;
-const BLITZ_LABEL = ['', 'BLITZ', 'SUPER BLITZ', 'MEGA BLITZ', 'ULTRA BLITZ', 'UNBELIEVABLE'] as const;
-
-/** Responsive stage width, camera elevation, spawn floor & camera distance: keeps the floor directly underneath near the lower edge (~87% down) across desktop & portrait phones so falling shattered glass lands close beneath you before gliding away! */
-function getTossStageLayout(): {
-  eyeZ: number;
-  eyeY: number;
-  targetY: number;
-  liftY: number;
-  stageHalfW: number;
-  spawnY: number;
-  portraitFactor: number;
-} {
-  const aspect = window.innerWidth / Math.max(1, window.innerHeight);
-  const eyeZ = aspect < 0.72 ? 4.35 : aspect < 0.95 ? 3.48 : aspect < 1.2 ? 2.94 : 2.72;
-  const targetY = aspect < 0.72 ? 1.18 : aspect < 0.95 ? 0.95 : aspect < 1.2 ? 0.80 : 0.72;
-  const eyeY = aspect < 0.72 ? 1.62 : aspect < 0.95 ? 1.32 : aspect < 1.2 ? 1.13 : 1.04;
-  const liftY = targetY - TOSS_CAM_TARGET[1];
-  const halfHAtZ0 = eyeZ * Math.tan(CAM_FOV * 0.5);
-  const halfWAtZ0 = halfHAtZ0 * aspect;
-  // On portrait phones (~0.57m half-width at eyeZ=4.35), gems span full edge-to-edge width and enter/exit cleanly past all edges!
-  const widthFrac = aspect < 0.72 ? 0.82 : aspect < 0.95 ? 0.76 : 0.66;
-  const stageHalfW = Math.max(0.48, Math.min(0.88, halfWAtZ0 * widthFrac));
-  const visibleBottomY = targetY - halfHAtZ0;
-  const spawnY = Math.min(-0.56, visibleBottomY - 0.34);
-  const portraitFactor = aspect < 0.72 ? 1.0 : aspect < 0.95 ? 0.45 : 0.0;
-  return { eyeZ, eyeY, targetY, liftY, stageHalfW, spawnY, portraitFactor };
-}
-
-let freeSym = false;
-let crackleOn = ENABLE_CRACKLE;
-let autoShatter = true;
-let slowMode = false;
-let shiftSlow = false;
-let paused = false;
-let canCut = false;
-let heroCamera: { eye: Vec3; target: Vec3 } | null = null;
-
-// Active live cutting plane(s) (in Free mode, only active while swiping!)
-let activePlane1N: Vec3 = norm3([1, 0, 0]);
-let activePlane1R = 0.18;
-let activePlane2N: Vec3 | null = null;
-let activePlane2R = -1;
-let displayPlane1N: Vec3 = [...activePlane1N] as Vec3;
-let displayPlane1R = activePlane1R;
-let displayPlane2N: Vec3 | null = null;
-let displayPlane2R = -1;
-let showCutLine = false;
-
-// Pending cracking piece + independent falling crystal chunks (explode ONLY on ground impact!)
-let pending: PendingCut | null = null;
-let bakingCutVisual: PendingCut | null = null;
-const inFlightBakes = new Map<number, PendingCut>();
-const fallingChunks: FallingChunk[] = [];
-const fallingBakes = new Map<number, FallingChunk>();
-let nextBakeId = 1;
-let nextShardId = 0;
-const scatters: ActiveScatter[] = [];
-const floorObstacles: StaticObstacleInput[] = [];
-
-// Swipe / slash state (Fruit Ninja style!)
-let activePointerId = -1;
-let swiping = false;
-let swipeStartX = 0;
-let swipeStartY = 0;
-let swipeCurX = 0;
-let swipeCurY = 0;
-let swipePrevDirX = 0;
-let swipePrevDirY = 0;
-let swipeInGlassDist = 0;
-let swipeEnteredGlass = false;
-let swipeDidSlice = false;
-let slashFlash = 0; // brief razor flash brightness on cleave
-const trailPts: TrailPoint[] = [];
-
-let viewProj: Float32Array = new Float32Array(16);
-let invViewProj: Float32Array = new Float32Array(16);
-
-function updateCamera() {
-  const aspect = Math.max(0.2, canvas.width / Math.max(1, canvas.height));
-  const proj = mat4Perspective(CAM_FOV, aspect, 0.05, 40.0);
-  const view = mat4LookAt(camEye, camTarget, [0, 1, 0]);
-  viewProj = mat4Mul(proj, view);
-  invViewProj = mat4Invert(viewProj);
-}
-
-/** Project a world-space point to CSS pixel coordinates { x, y, visible }. */
-function projectToScreen(wp: Vec3): { x: number; y: number; visible: boolean } {
-  const cx = viewProj[0] * wp[0] + viewProj[4] * wp[1] + viewProj[8] * wp[2] + viewProj[12];
-  const cy = viewProj[1] * wp[0] + viewProj[5] * wp[1] + viewProj[9] * wp[2] + viewProj[13];
-  const cw = viewProj[3] * wp[0] + viewProj[7] * wp[1] + viewProj[11] * wp[2] + viewProj[15];
-  if (cw <= 0.001) return { x: -999, y: -999, visible: false };
-  const ndcX = cx / cw;
-  const ndcY = cy / cw;
-  return {
-    x: (ndcX * 0.5 + 0.5) * window.innerWidth,
-    y: (0.5 - ndcY * 0.5) * window.innerHeight,
-    visible: ndcX >= -1.05 && ndcX <= 1.05 && ndcY >= -1.05 && ndcY <= 1.05,
-  };
-}
-
-/** Unproject CSS pixel coordinate (clientX, clientY) to a unit world ray direction from CAM_EYE. */
-function screenToRay(clientX: number, clientY: number): Vec3 {
-  const ndcX = (clientX / Math.max(1, window.innerWidth)) * 2 - 1;
-  const ndcY = 1 - (clientY / Math.max(1, window.innerHeight)) * 2;
-  const x0 = invViewProj[0] * ndcX + invViewProj[4] * ndcY + invViewProj[12];
-  const y0 = invViewProj[1] * ndcX + invViewProj[5] * ndcY + invViewProj[13];
-  const z0 = invViewProj[2] * ndcX + invViewProj[6] * ndcY + invViewProj[14];
-  const w0 = invViewProj[3] * ndcX + invViewProj[7] * ndcY + invViewProj[15];
-
-  const x1 = invViewProj[0] * ndcX + invViewProj[4] * ndcY + invViewProj[8] + invViewProj[12];
-  const y1 = invViewProj[1] * ndcX + invViewProj[5] * ndcY + invViewProj[9] + invViewProj[13];
-  const z1 = invViewProj[2] * ndcX + invViewProj[6] * ndcY + invViewProj[10] + invViewProj[14];
-  const w1 = invViewProj[3] * ndcX + invViewProj[7] * ndcY + invViewProj[11] + invViewProj[15];
-
-  const p0: Vec3 = [x0 / w0, y0 / w0, z0 / w0];
-  const p1: Vec3 = [x1 / w1, y1 / w1, z1 / w1];
-  return norm3(sub3(p1, p0));
-}
-
-/** Exact ray vs a single convex polyhedron positioned at (pos, quat). */
-function rayHitsPolyAt(clientX: number, clientY: number, poly: Poly, pos: Vec3, quat: Quat): boolean {
-  const worldDir = screenToRay(clientX, clientY);
-  const invQ = qConj(quat);
-  const ro = qRotate(invQ, sub3(camEye, pos));
-  const rd = norm3(qRotate(invQ, worldDir));
-
-  let tMin = 0;
-  let tMax = 1e6;
-  for (const f of poly.faces) {
-    const num = f.d - dot3(f.n, ro);
-    const denom = dot3(f.n, rd);
-    if (Math.abs(denom) < 1e-7) {
-      if (num < 0) return false;
-    } else {
-      const t = num / denom;
-      if (denom > 0) tMax = Math.min(tMax, t);
-      else tMin = Math.max(tMin, t);
-      if (tMin > tMax) return false;
-    }
-  }
-  return tMax > 0.01;
-}
-
-/** Exact ray vs convex polyhedron hit test in world space against the pedestal/carve block. */
-function rayHitsBlock(clientX: number, clientY: number): boolean {
-  if (blockParts.length === 0) return false;
-  for (const poly of blockParts) {
-    if (rayHitsPolyAt(clientX, clientY, poly, blockPos, blockQuat)) return true;
-  }
-  return false;
-}
-
-/**
- * Compute exact 3D cutting plane spanned by camEye and screen swipe segment (x0,y0) -> (x1,y1)
- * relative to `refCenter`, oriented with d >= 0 so n points toward the piece furthest from center!
- */
-function swipeToWorldPlaneAt(x0: number, y0: number, x1: number, y1: number, refCenter: Vec3): { n: Vec3; d: number } | null {
-  if (Math.hypot(x1 - x0, y1 - y0) < 10) return null;
-  const r0 = screenToRay(x0, y0);
-  const r1 = screenToRay(x1, y1);
-  const cr = cross3(r0, r1);
-  const l = len3(cr);
-  if (l < 1e-5) return null;
-  let n: Vec3 = [cr[0] / l, cr[1] / l, cr[2] / l];
-  let d = dot3(sub3(camEye, refCenter), n);
-  if (d < 0) {
-    n = [-n[0], -n[1], -n[2]];
-    d = -d;
-  }
-  return { n, d };
-}
-
-function swipeToWorldPlane(x0: number, y0: number, x1: number, y1: number): { n: Vec3; d: number } | null {
-  return swipeToWorldPlaneAt(x0, y0, x1, y1, blockPos);
-}
-
-function uploadMainBlocks() {
-  gpu.setMainBlocks(
-    blockParts.map((p) => ({
-      verts: triangulatePoly(p),
-      planes: polyPlanes(p),
-    })),
-  );
-}
-
-/** Update live cutting line(s) & glowing cross-section preview loops. */
-function updateLivePreview() {
-  // Case A: Guided Shape / Letter Carve Plan
-  if (carvePlan) {
-    if (pending || carveStepIdx >= carvePlan.steps.length) {
-      canCut = false;
-      showCutLine = false;
-      activePlane2N = null;
-      activePlane2R = -1;
-      gpu.setSectionLoops([], camEye);
-      return;
-    }
-
-    const step = carvePlan.steps[carveStepIdx];
-    const loops: Vec3[][] = [];
-
-    if (step.kind === 'plane') {
-      showCutLine = true;
-      const p0 = step.planes[0];
-      activePlane1N = norm3(qRotate(blockQuat, p0.n));
-      activePlane1R = p0.d;
-      if (step.planes.length > 1) {
-        const p1 = step.planes[1];
-        activePlane2N = norm3(qRotate(blockQuat, p1.n));
-        activePlane2R = p1.d;
-      } else {
-        activePlane2N = null;
-        activePlane2R = -1;
-      }
-
-      for (const pl of step.planes) {
-        for (const bp of blockParts) {
-          const loop = intersectPolyPlane(bp, pl.n, pl.d);
-          if (loop.length >= 3) {
-            loops.push(loop.map((pt) => add3(blockPos, qRotate(blockQuat, pt))));
-          }
-        }
-      }
-      canCut = true;
-      gpu.setSectionLoops(loops, camEye);
-      return;
-    } else {
-      const c0 = step.chunks[0];
-      const isInteriorHole = Math.abs(c0.pushDir[2]) > 0.85;
-      showCutLine = !isInteriorHole;
-      activePlane1N = norm3(qRotate(blockQuat, c0.cutPlane.n));
-      activePlane1R = Math.max(0.02, c0.cutPlane.d);
-      if (step.chunks.length > 1 && !isInteriorHole) {
-        const c1 = step.chunks[1];
-        activePlane2N = norm3(qRotate(blockQuat, c1.cutPlane.n));
-        activePlane2R = Math.max(0.02, c1.cutPlane.d);
-      } else {
-        activePlane2N = null;
-        activePlane2R = -1;
-      }
-
-      for (const ch of step.chunks) {
-        for (const f of ch.poly.faces) {
-          if (Math.abs(f.n[2]) > 0.9 && f.verts.length >= 3) {
-            loops.push(f.verts.map((pt) => add3(blockPos, qRotate(blockQuat, pt))));
-          }
-        }
-      }
-      canCut = true;
-      gpu.setSectionLoops(loops, camEye);
-      return;
-    }
-  }
-
-  // Case B: Free Fruit-Ninja Slicing Mode — glass stays 100% pure & unobstructed until you swipe!
-  if (!swiping || swipeDidSlice || blockParts.length === 0) {
-    canCut = false;
-    showCutLine = false;
-    activePlane2N = null;
-    activePlane2R = -1;
-    gpu.setSectionLoops([], camEye);
+/** The tool in hand, at a point of the page. What it cuts loose is blown out: in the next frame, so that the
+ *  holes and their cracks are seen first. */
+let burst = false;
+function shoot(px: number, py: number) {
+  if (state !== 'intact') return;
+  const p = plan;
+  if (p && p.laid && !p.off && p.tool === tool && Math.hypot(px - p.px, py - p.py) <= 3) { fire(p); return; }
+  voidPlan();
+  let hit = false;
+  if (tool === 'sledge') {
+    sound.blow();
+    flash = 0.2; recoil = 2.2;
+    hit = strike(px, py, 0, 0, 2.2, 1.6, true);
+  } else if (tool === 'shot') {
+    sound.shot();
+    flash = 1; recoil = 1.5;
+    // the pellets arrive one to a frame (see `pellet`): seven webs in every pane at once would hold the page up
+    for (let i = 0; i < 7; i++) pellets.push([px, py, gauss() * 0.045, gauss() * 0.045]);
     return;
-  }
-
-  const wp = swipeToWorldPlane(swipeStartX, swipeStartY, swipeCurX, swipeCurY);
-  if (!wp) {
-    canCut = false;
-    showCutLine = false;
-    gpu.setSectionLoops([], camEye);
-    return;
-  }
-
-  showCutLine = true;
-  activePlane1N = wp.n;
-  activePlane1R = wp.d;
-  if (freeSym && wp.d > 0.015) {
-    activePlane2N = [-wp.n[0], -wp.n[1], -wp.n[2]];
-    activePlane2R = wp.d;
   } else {
-    activePlane2N = null;
-    activePlane2R = -1;
+    sound.shot();
+    flash = 1; recoil = 1;
+    hit = strike(px, py, 0, 0, 0.75 + Math.random() * 0.6, 1, false);
   }
-
-  const invQ = qConj(blockQuat);
-  const localPlanes: Plane[] = [{ n: norm3(qRotate(invQ, wp.n)), d: wp.d }];
-  if (activePlane2N) {
-    localPlanes.push({ n: norm3(qRotate(invQ, activePlane2N)), d: wp.d });
+  if (!hit) return;
+  shots++;
+  setHint();
+  burst = true;
+}
+// ---------------------------------------------------------------- the shot before it is fired
+// A mouse that has stood still for `AIM_MS` is taking aim. The bullet that would go from there is
+// worked out then: its cracks on copies of the panes, and what they cut loose. A click at that place has only
+// to show it, and the glass gives in the frame of the shot and not a tenth of a second after. A finger gives
+// no such warning, and a load of shot is seven dice thrown over seven frames: those are worked out as before.
+interface Hit { L: Layer; pane: Pane; x: number; y: number; res: ReturnType<Pane['shoot']>; patch: { x: number; y: number; w: number; h: number; data: Uint8ClampedArray } | null }
+interface Plan { px: number; py: number; tool: Tool; at: number; aims: [number, number][]; hits: Hit[]; laid: boolean; off: boolean }
+let plan: Plan | null = null; // while there is one, `job` and `ready` are its own
+const AIM_MS = 40; // (milliseconds)
+const rest = { x: -1, y: -1, since: 0, on: false, stale: 0 };
+function voidPlan() {
+  if (plan) { plan = null; job = null; ready = null; }
+}
+/** The blow on copies of the panes, then what it cuts loose (`loosenSteps`). Nothing of it is seen. */
+function* planSteps(p: Plan): Generator<void, Loose | null> {
+  const blunt = p.tool === 'sledge';
+  const energy = blunt ? 2.2 : 0.75 + Math.random() * 0.6;
+  for (const L of layers) {
+    const [x, y] = p.aims[L.i];
+    if (!glassAt(L, x, y)) continue;
+    if (L.tempered) { p.off = true; break; } // (dice: quick enough at the click)
+    const pane = L.pane.clone();
+    const res = pane.shoot(x, y, p.at + L.i * 0.012, energy, blunt);
+    yield;
+    // its hole and crushed glass, on that pane's part of the mask as it is now: kept as a patch of it
+    if (aside.width !== mw || aside.height !== mh) { aside.width = mw; aside.height = mh; }
+    actx.globalCompositeOperation = 'copy';
+    actx.drawImage(mask, CX(L), CY(L), mw, mh, 0, 0, mw, mh);
+    if (blunt) res.impact.r = 0;
+    const r = blunt ? drawMask(L, res.impact, 0.016, false, pane, actx, 0, 0) : drawMask(L, res.impact, res.impact.r, true, pane, actx, 0, 0);
+    p.hits.push({ L, pane, x, y, res, patch: r && { x: r[0], y: r[1], w: r[2], h: r[3], data: actx.getImageData(r[0], r[1], r[2], r[3]).data } });
+    yield;
+    if (blunt) break;
   }
-
-  const loops: Vec3[][] = [];
-  let valid = false;
-  for (const pl of localPlanes) {
-    for (const bp of blockParts) {
-      const loop = intersectPolyPlane(bp, pl.n, pl.d);
-      if (loop.length >= 3) {
-        const sp = splitPoly(bp, pl.n, pl.d);
-        if (sp.neg && sp.pos && sp.neg.volume > 0.00005 && sp.pos.volume > 0.00005) {
-          valid = true;
-          loops.push(loop.map((pt) => add3(blockPos, qRotate(blockQuat, pt))));
-        }
-      }
+  p.laid = true;
+  if (p.off || !p.hits.length) return null;
+  return yield* loosenSteps(new Map(p.hits.map((h) => [h.L, h])));
+}
+/** The click: what was worked out is put where it belongs. If what it cuts loose is ready it goes in this
+ *  frame; if not, as soon as it is. */
+function fire(p: Plan) {
+  plan = null;
+  rest.stale = 0;
+  const blunt = p.tool === 'sledge';
+  if (blunt) { sound.blow(); flash = 0.2; recoil = 2.2; } else { sound.shot(); flash = 1; recoil = 1; }
+  if (!p.hits.length) return; // (wide, or through a hole)
+  const late = now - p.at; // the cracks start to run now, not when they were worked out
+  for (const h of p.hits) {
+    const L = h.L;
+    L.pane = h.pane;
+    h.res.impact.time += late;
+    for (const s of h.res.segs) { s.ta += late; s.tb += late; }
+    renderer.addCracks(L.i, L.pane, h.res.segs);
+    if (h.patch) {
+      const q = h.patch;
+      mctx.putImageData(new ImageData(q.data as Uint8ClampedArray<ArrayBuffer>, q.w, q.h), CX(L) + q.x, CY(L) + q.y);
+      renderer.setMaskPart(CX(L) + q.x, CY(L) + q.y, q.w, q.h, q.data);
     }
+    for (const t of h.res.ticks) sound.tick(t + late - now);
+    puff(L, h.x, h.y, blunt ? 1.6 : 1);
   }
-  canCut = valid;
-  gpu.setSectionLoops(loops, camEye);
+  shots++;
+  setHint();
 }
-
-function updateHudUI() {
-  const showGame = tossMode && !carvePlan;
-  hudEl.hidden = !showGame;
-  if (!showGame) return;
-  hudLevelEl.textContent = String(currentLevel);
-  hudScoreEl.textContent = String(score);
-  hudBestEl.textContent = String(bestScore);
-}
-
-/** Populate 5 slowly levitating cool-mineral crystals behind the frosted PLAY card on initial boot! */
-function setupReadyBackdrop() {
-  backdropGems.length = 0;
-  gpu.clearAllCutSlots();
-  const specs: Array<{
-    gemId: number;
-    variant: number;
-    scale: number;
-    laneX: number;
-    baseY: number;
-    portraitYOffset: number;
-    z: number;
-    bobAmp: number;
-    bobSpeed: number;
-    phase: number;
-    angVel: Vec3;
-  }> = [
-    { gemId: 3, variant: 0, scale: 0.96, laneX: -0.84, baseY: 0.98, portraitYOffset: 0.24, z: -0.10, bobAmp: 0.055, bobSpeed: 0.85, phase: 0.2, angVel: [0.22, 0.36, 0.14] },
-    { gemId: 4, variant: 1, scale: 0.92, laneX: -0.34, baseY: 0.42, portraitYOffset: -0.04, z: -0.30, bobAmp: 0.048, bobSpeed: 0.72, phase: 1.7, angVel: [-0.18, 0.28, 0.20] },
-    { gemId: 2, variant: 2, scale: 1.06, laneX: 0.08, baseY: 0.84, portraitYOffset: 0.18, z: 0.06, bobAmp: 0.060, bobSpeed: 0.78, phase: 3.1, angVel: [0.16, -0.32, 0.12] },
-    { gemId: 5, variant: 3, scale: 0.94, laneX: 0.82, baseY: 0.94, portraitYOffset: 0.22, z: -0.16, bobAmp: 0.052, bobSpeed: 0.90, phase: 4.4, angVel: [-0.20, -0.30, -0.15] },
-    { gemId: 8, variant: 0, scale: 0.88, laneX: 0.44, baseY: 0.38, portraitYOffset: -0.06, z: 0.14, bobAmp: 0.045, bobSpeed: 0.80, phase: 5.5, angVel: [0.24, 0.26, -0.18] },
-  ];
-
-  const { eyeZ, liftY, stageHalfW, portraitFactor } = getTossStageLayout();
-  const brng = mulberry32(20260209);
-
-  for (let i = 0; i < specs.length; i++) {
-    const sp = specs[i];
-    const poly = makeCrystalPoly(CRYSTAL_SIZE * sp.scale, sp.variant);
-    const zScale = Math.max(0.75, (eyeZ - sp.z) / eyeZ);
-    const pos: Vec3 = [
-      sp.laneX * stageHalfW * zScale,
-      sp.baseY + liftY + portraitFactor * sp.portraitYOffset,
-      sp.z,
-    ];
-    const quat = qNorm(
-      qMul(
-        qFromAxisAngle([0, 1, 0], (brng() - 0.5) * Math.PI * 1.4),
-        qFromAxisAngle([1, 0, 0], (brng() - 0.5) * 0.9),
-      ),
-    );
-    gpu.setCutSlot(
-      i,
-      {
-        verts: triangulatePoly(poly),
-        planes: polyPlanes(poly),
-        crackVerts: new Float32Array(0),
-        surfaceCrackVerts: new Float32Array(0),
-      },
-      pos,
-      quat,
-      sp.gemId,
-    );
-    backdropGems.push({
-      slotIdx: i,
-      gemId: sp.gemId,
-      laneX: sp.laneX,
-      baseY: sp.baseY,
-      portraitYOffset: sp.portraitYOffset,
-      z: sp.z,
-      bobAmp: sp.bobAmp,
-      bobSpeed: sp.bobSpeed,
-      phase: sp.phase,
-      quat,
-      angVel: sp.angVel,
-    });
-  }
-}
-
-/** Spawn one slowly falling cool-mineral gem from above the frame for the meditative Replay attract mode! */
-function spawnAttractGem() {
-  const maxAttract = IS_MOBILE ? 4 : 6;
-  if (attractGems.length >= maxAttract) return;
-  const used = new Set<number>();
-  for (const ag of attractGems) used.add(ag.slotIdx);
-  let slotIdx = -1;
-  for (let i = 0; i < MAX_CUT_SLOTS; i++) {
-    if (!used.has(i)) { slotIdx = i; break; }
-  }
-  if (slotIdx < 0) return;
-
-  const { eyeZ, targetY, stageHalfW } = getTossStageLayout();
-  const zCandidates = [0.18, 0.04, 0.30, -0.06, 0.12, 0.24];
-  let z = zCandidates[Math.floor(rng() * zCandidates.length)];
-  for (const zc of zCandidates) {
-    if (attractGems.every((o) => Math.abs(o.pos[2] - zc) >= 0.16)) {
-      z = zc;
-      break;
+/** Once a frame: is the mouse taking aim, and is what was worked out for it still where the mouse points?
+ *  With `Camera sway` up the camera moves, and the ray through a point of the page with it. When a hole would be four pixels from
+ *  the pointer it is worked out again, four times at most: a mouse that rests longer than that is not about
+ *  to shoot. */
+function aim() {
+  if (plan) {
+    let ok = true;
+    for (const L of plan.laid ? plan.hits.map((q) => q.L) : layers) {
+      const a = plan.aims[L.i], b = local(L, plan.px, plan.py);
+      const pixel = (2 * Math.tan(FOV / 2) * Math.abs(cam.eye[2] - L.z)) / h; // metres, on that pane
+      if (Math.hypot(a[0] - b[0], a[1] - b[1]) > 4 * pixel) ok = false;
     }
+    if (ok) return;
+    voidPlan();
+    rest.stale++;
   }
-  const zDist = Math.max(1.2, eyeZ - z);
-  const visHalfH = zDist * Math.tan(CAM_FOV * 0.5);
-  const zScale = Math.max(0.75, zDist / eyeZ);
-  // Pick a horizontal lane spaced away from the most recent attract gem so they form a balanced curtain
-  let laneX = (rng() * 2 - 1) * 1.02;
-  if (attractGems.length > 0) {
-    const prev = attractGems[attractGems.length - 1];
-    if (Math.abs(laneX * stageHalfW * zScale - prev.baseX) < stageHalfW * 0.45) {
-      laneX = -Math.sign(prev.baseX || 1) * (0.25 + rng() * 0.78);
-    }
-  }
-  const baseX = laneX * stageHalfW * zScale;
-  const startY = targetY + visHalfH + 0.34 + rng() * 0.18;
-
-  const gemId = GEM_COLORS[Math.floor(rng() * GEM_COLORS.length)];
-  const poly = makeCrystalPoly(CRYSTAL_SIZE * (0.76 + rng() * 0.28), Math.floor(rng() * 4));
-  const quat = qNorm(
-    qMul(
-      qFromAxisAngle([0, 1, 0], rng() * Math.PI * 2),
-      qFromAxisAngle([1, 0, 0], (rng() - 0.5) * Math.PI),
-    ),
-  );
-  const angVel: Vec3 = [(rng() - 0.5) * 0.55, (rng() - 0.5) * 0.65, (rng() - 0.5) * 0.45];
-  const pos: Vec3 = [baseX, startY, z];
-
-  gpu.setCutSlot(
-    slotIdx,
-    {
-      verts: triangulatePoly(poly),
-      planes: polyPlanes(poly),
-      crackVerts: new Float32Array(0),
-      surfaceCrackVerts: new Float32Array(0),
-    },
-    pos,
-    quat,
-    gemId,
-  );
-  attractGems.push({
-    slotIdx,
-    poly,
-    gemId,
-    pos,
-    vy: -(0.28 + rng() * 0.16),
-    swayAmp: 0.025 + rng() * 0.035,
-    swaySpeed: 0.6 + rng() * 0.45,
-    phase: rng() * Math.PI * 2,
-    baseX,
-    quat,
-    angVel,
-  });
+  if (!rest.on || down || taping || replay.on || state !== 'intact' || tool === 'shot' || job || ready || burst || pellets.length || rest.stale >= 4) return;
+  if (performance.now() - rest.since < AIM_MS) return;
+  plan = { px: rest.x, py: rest.y, tool, at: now, aims: layers.map((L) => local(L, rest.x, rest.y)), hits: [], laid: false, off: false };
+  job = planSteps(plan);
+  pump();
 }
 
-function showBanner(mode: 'play' | 'replay') {
-  bannerEl.dataset.mode = mode;
-  if (mode === 'play') {
-    bannerTitleEl.textContent = 'Play';
-    bannerJpEl.textContent = '始める';
-    bannerEl.setAttribute('aria-label', 'Play');
-  } else {
-    bannerTitleEl.textContent = 'Replay';
-    bannerJpEl.textContent = 'もう一度';
-    bannerEl.setAttribute('aria-label', 'Replay');
+/** The next pellet of a load of shot: a smaller hole and shorter cracks than a bullet's, and many of them, so
+ *  the webs run into each other. After the last, what they cut loose goes. */
+const pellets: number[][] = [];
+let pelletHit = false;
+function pellet() {
+  const [px, py, dx, dy] = pellets.shift()!;
+  if (state === 'intact') {
+    const hole = CRACKS.hole;
+    CRACKS.hole = hole * 0.55;
+    pelletHit = strike(px, py, dx, dy, 0.3 + Math.random() * 0.3, 0.3, false) || pelletHit;
+    CRACKS.hole = hole;
   }
-  bannerEl.hidden = false;
-  canvas.classList.add('replay-ready');
+  if (pellets.length) return;
+  if (pelletHit) { shots++; setHint(); burst = true; }
+  pelletHit = false;
+}
+function setTool(t: Tool) {
+  if (t !== tool) voidPlan();
+  tool = t;
+  toolBtn.dataset.tool = t;
+  modeTag.textContent = t === 'bullet' ? 'Tool: bullet' : t === 'shot' ? 'Tool: shot' : 'Tool: sledge';
+  modeTag.hidden = false;
+  clearTimeout(modeTimer);
+  modeTimer = window.setTimeout(() => { modeTag.hidden = true; }, 1600);
 }
 
-function showPlayBanner() {
-  showBanner('play');
+// what has left a pane in an earlier fall, read off its part of the mask (blue)
+function goneAt(L: Layer, x: number, y: number) {
+  if (!L.maskData) return false;
+  const px = Math.floor(LX(L, x)), py = Math.floor(LY(L, y));
+  if (px < 0 || py < 0 || px >= mw || py >= mh) return true;
+  return L.maskData[(py * mw + px) * 4 + 2] > 127;
+}
+/** Is this face of a pane's crack graph one that already fell? Asked just inside a few of its edges. */
+function loopGone(L: Layer, loop: number[], p: Pane = L.pane) {
+  if (!L.maskData) return false;
+  const n = loop.length, step = Math.max(1, Math.floor(n / 7));
+  let yes = 0, all = 0;
+  for (let i = 0; i < n; i += step) {
+    const a = loop[i], b = loop[(i + 1) % n];
+    const ax = p.nx[a], ay = p.ny[a], bx = p.nx[b], by = p.ny[b];
+    const l = Math.hypot(bx - ax, by - ay);
+    if (l < 1e-5) continue;
+    // the inside of a counter-clockwise loop is on the left
+    if (goneAt(L, (ax + bx) / 2 - ((by - ay) / l) * 0.0015, (ay + by) / 2 + ((bx - ax) / l) * 0.0015)) yes++;
+    all++;
+  }
+  return all > 0 && yes * 2 > all;
 }
 
-function showReplayBanner() {
-  showBanner('replay');
+/** Which strip of tape is this face under, if any? Under one it is held: with the pane, or with the strip. */
+function taped(L: Layer, loop: number[], p: Pane = L.pane) {
+  if (!L.tapes.length) return -1;
+  let cx = 0, cy = 0;
+  for (const n of loop) { cx += p.nx[n]; cy += p.ny[n]; }
+  cx /= loop.length; cy /= loop.length;
+  for (let k = 0; k < L.tapes.length; k++) {
+    const t = L.tapes[k];
+    if (t.fell) continue;
+    const dx = t.bx - t.ax, dy = t.by - t.ay;
+    if (Math.abs((cx - t.ax) * dy - (cy - t.ay) * dx) / Math.hypot(dx, dy) < t.w / 2) return k;
+  }
+  return -1;
+}
+/** The four corners of a strip, in the world and in pane space: its line, cut to the pane. */
+function tapeQuad(L: Layer, t: Layer['tapes'][number]) {
+  const dx = t.bx - t.ax, dy = t.by - t.ay, l = Math.hypot(dx, dy), ux = dx / l, uy = dy / l;
+  let t0 = -1e9, t1 = 1e9;
+  if (Math.abs(ux) > 1e-6) { const a = (0 - t.ax) / ux, b = (L.pane.W - t.ax) / ux; t0 = Math.max(t0, Math.min(a, b)); t1 = Math.min(t1, Math.max(a, b)); }
+  if (Math.abs(uy) > 1e-6) { const a = (0 - t.ay) / uy, b = (L.pane.H - t.ay) / uy; t0 = Math.max(t0, Math.min(a, b)); t1 = Math.min(t1, Math.max(a, b)); }
+  if (t1 <= t0) return null;
+  const nx = (-uy * t.w) / 2, ny = (ux * t.w) / 2;
+  const q: number[] = [], uv: number[] = [];
+  for (const [k, s] of [[t0, -1], [t1, -1], [t1, 1], [t0, 1]]) {
+    const x = t.ax + ux * k + nx * s, y = t.ay + uy * k + ny * s;
+    q.push(x + L.x, y + L.y, L.z + 0.0008); uv.push(x, y);
+  }
+  return { q, uv };
+}
+function showTapes() {
+  const strips: { q: number[]; uv: number[] }[] = [];
+  for (const L of layers) for (const t of L.tapes) { const s = t.fell ? null : tapeQuad(L, t); if (s) strips.push(s); }
+  renderer.setTapes(strips);
+}
+/** The strips that go down in a fall: from now on each rides one of its shards. */
+function dropTapes(set: ShardSet, base: number) {
+  for (const g of set.groups) {
+    const L = layers[Math.floor(g.group / 100)], t = L?.tapes[g.group % 100];
+    if (!t || t.fell) continue;
+    const s = tapeQuad(L, t);
+    t.fell = true;
+    if (s) renderer.addFallenTape(s.q.map((v, i) => v - g.c[i % 3]), s.uv, base + g.id);
+  }
+  showTapes();
+}
+/** A strip of tape straight across every pane that stands, along the line through two points of the glass. */
+function layTape(ax: number, ay: number, bx: number, by: number) {
+  if (state !== 'intact' || Math.hypot(bx - ax, by - ay) < 1e-4) return;
+  voidPlan(); // (what the tape holds is not what was worked out)
+  // (the line is given along the wall: each pane keeps it in its own space)
+  for (const L of layers) if (L.standing && L.tapes.length < 99) { const ox = W / 2 + L.x, oy = L.y - Y0; L.tapes.push({ ax: ax - ox, ay: ay - oy, bx: bx - ox, by: by - oy, w: V.tape / 100, fell: false }); }
+  showTapes();
+  sound.tick(0);
 }
 
-function hideBanner() {
-  bannerEl.hidden = true;
-  canvas.classList.remove('replay-ready');
-}
-
-function spawnCallout(worldPos: Vec3, text: string, sub?: string, emphasis = false, color = '#1c1c1c') {
-  const sp = projectToScreen(worldPos);
-  if (!sp.visible) return;
-  callouts.push({
-    x: sp.x,
-    y: sp.y - 18,
-    text,
-    sub,
-    color,
-    age: 0,
-    maxAge: emphasis ? 0.92 : 0.56,
-    emphasis,
-  });
-}
-
-function addScore(pts: number, worldPos?: Vec3, label?: string, sub?: string, emphasis = false, gemId = 0) {
-  score += pts;
-  if (score > bestScore) {
-    bestScore = score;
-    try { localStorage.setItem('shatter-2026-best', String(bestScore)); } catch { /* ignore */ }
-  }
-  if (worldPos && label) {
-    spawnCallout(worldPos, label, sub, emphasis, GEM_TEXT_COLORS[gemId] ?? '#1c1c1c');
-  }
-  updateHudUI();
-}
-
-/** Resolve an accumulated Fruit Ninja same-direction combo (3+ gems -> +N bonus, plus Blitz streak!). */
-function flushStrokeCombo(nowMs: number) {
-  const n = strokeMultiCount;
-  const pos: Vec3 = [...strokeLastPos] as Vec3;
-  const gemId = strokeLastGemId;
-  strokeMultiCount = 0;
-  strokeHitIds.clear();
-  strokeLastHitAt = -99999;
-
-  if (n < 3) return;
-
-  const pan = Math.max(-1, Math.min(1, pos[0] * 0.9));
-  sound.comboChime(n, pan);
-  sound.miniShatter(pan, 1.08);
-  addScore(n, pos, `${n}× COMBO`, `+${n}`, true, gemId);
-
-  // Fruit Ninja Blitz streak: chaining combos back-to-back within 5.5s escalates +5 -> +10 -> +15 -> +20 -> +30!
-  if (nowMs - lastComboAt <= 5500) {
-    blitzTier = Math.min(BLITZ_BONUS.length - 1, blitzTier + 1);
-    const blitzPts = BLITZ_BONUS[blitzTier];
-    const blitzPos: Vec3 = [pos[0], pos[1] - 0.16, pos[2]];
-    addScore(blitzPts, blitzPos, BLITZ_LABEL[blitzTier], `+${blitzPts}`, true, gemId);
-  } else {
-    blitzTier = 0;
-  }
-  lastComboAt = nowMs;
-
-  // Celebratory mid-air crystal burst: explode extra refractive glass shards & sparkling splinters right in the air!
-  const comboSize = CRYSTAL_SIZE * Math.min(1.05, 0.78 + (n - 3) * 0.08 + blitzTier * 0.06);
-  const comboPoly = makeCrystalPoly(comboSize, Math.floor(rng() * 4));
-  const comboQuat = qNorm(
-    qMul(
-      qFromAxisAngle([0, 1, 0], rng() * Math.PI * 2),
-      qFromAxisAngle([1, 0, 0], (rng() - 0.5) * Math.PI),
-    ),
-  );
-  const shardBudget = IS_MOBILE
-    ? Math.min(24, 16 + (n - 3) * 3 + blitzTier * 2)
-    : Math.min(38, 24 + (n - 3) * 4 + blitzTier * 3);
-  explodePolyMidAir(comboPoly, pos, comboQuat, [0, 0.55, 0], gemId, shardBudget, 0.78);
-  burstSplinters(
-    [pos],
-    [[0, 0, 0]],
-    [0, 1.15, 0],
-    Math.min(540, 260 + (n - 3) * 80 + blitzTier * 70),
-    cfg.explodeForce * 1.15,
-    0.0018,
-    0.0076,
-    gemId,
-  );
-}
-
-function updateActionUI() {
-  updateHudUI();
-}
-
-function burstSplinters(
-  origins: Vec3[],
-  localOrigins: Vec3[],
-  baseVel: Vec3,
-  count: number,
-  spread: number,
-  sizeMin: number,
-  sizeMax: number,
-  gemId = 0,
-) {
-  if (origins.length === 0) return;
-  const scaledCount = Math.max(1, Math.min(SPLINTER_CAP, Math.round(count * SPLINTER_SCALE)));
-  const pal = PALETTES[paletteIdx];
-  const gemCol = GEM_SPLINTER_COLORS[gemId];
-  const spawns: SplinterSpawn[] = [];
-  for (let i = 0; i < scaledCount; i++) {
-    const idx = Math.floor(rng() * origins.length);
-    const o = origins[idx];
-    const lo = localOrigins[idx];
-    const jitter: Vec3 = [(rng() - 0.5) * 0.03, (rng() - 0.5) * 0.03, (rng() - 0.5) * 0.03];
-    const dir = norm3([
-      baseVel[0] + (rng() - 0.5) * spread * 2,
-      baseVel[1] + (rng() - 0.32) * spread * 2,
-      baseVel[2] + (rng() - 0.5) * spread * 2,
-    ]);
-    const speed = len3(baseVel) * (0.4 + rng() * 0.9) + rng() * spread;
-    spawns.push({
-      pos: add3(o, jitter),
-      vel: scale3(dir, speed),
-      size: sizeMin + Math.pow(rng(), 2.2) * (sizeMax - sizeMin),
-      maxAge: IS_MOBILE ? 4.5 + rng() * 3.5 : 8 + rng() * 8,
-      color: gemCol ? ([...gemCol] as Vec3) : samplePaletteColor(lo, carvePlan ? HALF_SIZE : CRYSTAL_HALF_SIZE, pal),
-      spinSpeed: 8 + rng() * 22,
-    });
-  }
-  gpu.spawnSplinters(spawns);
-}
-
-/** Lowest world-space Y coordinate among all vertices of a convex polyhedron at (pos, quat). */
-function getPolyMinWorldY(poly: Poly, pos: Vec3, quat: Quat): number {
-  let minY = Infinity;
-  for (const f of poly.faces) {
-    for (const v of f.verts) {
-      const wy = pos[1] + qRotate(quat, v)[1];
-      if (wy < minY) minY = wy;
-    }
-  }
-  return minY;
-}
-
-/** Integrate quaternion forward by angular velocity vector over dt seconds. */
-function stepQuat(q: Quat, angVel: Vec3, dt: number): Quat {
-  const ang = len3(angVel) * dt;
-  if (ang <= 1e-5) return [...q] as Quat;
-  return qNorm(qMul(qFromAxisAngle(norm3(angVel), ang), q));
-}
-
-/** Allocate a free GPU CutSlot (0..MAX_CUT_SLOTS-1); if full, detonate the oldest/lowest falling chunk. */
-function allocCutSlot(): number {
-  const used = new Set<number>();
-  for (const fc of flyingCrystals) used.add(fc.slotIdx);
-  for (const ch of fallingChunks) used.add(ch.slotIdx);
-  for (const ag of attractGems) used.add(ag.slotIdx);
-  for (let i = 0; i < MAX_CUT_SLOTS; i++) {
-    if (!used.has(i)) return i;
-  }
-  // All slots occupied: free the lowest falling chunk first
-  if (fallingChunks.length > 0) {
-    let oldest = fallingChunks[0];
-    for (const c of fallingChunks) {
-      if (c.worldPos[1] < oldest.worldPos[1]) oldest = c;
-    }
-    const freed = oldest.slotIdx;
-    if (oldest.bakedResp) {
-      detonateFallingChunk(oldest);
-    } else {
-      gpu.clearCutSlot(freed);
-      oldest.detonated = true;
-      const idx = fallingChunks.indexOf(oldest);
-      if (idx >= 0) fallingChunks.splice(idx, 1);
-    }
-    return freed;
-  }
-  return 0;
-}
-
-/** Pre-bake a falling crystal chunk's Rapier floor-impact explosion just before touchdown so detonation has ZERO lag! */
-function startFallingChunkBake(ch: FallingChunk, dtHit: number) {
-  if (ch.bakeStarted) return;
-  ch.bakeStarted = true;
-
-  const hitPos: Vec3 = [
-    ch.worldPos[0] + ch.worldVel[0] * dtHit,
-    ch.worldPos[1] + ch.worldVel[1] * dtHit - 0.5 * CHUNK_GRAVITY * dtHit * dtHit,
-    ch.worldPos[2] + ch.worldVel[2] * dtHit,
-  ];
-  const hitVel: Vec3 = [
-    ch.worldVel[0],
-    ch.worldVel[1] - CHUNK_GRAVITY * dtHit,
-    ch.worldVel[2],
-  ];
-  const hitQuat = stepQuat(ch.quat, ch.angVel, dtHit);
-  const minHitY = getPolyMinWorldY(ch.cutPoly, hitPos, hitQuat);
-  if (minHitY < 0.015) {
-    hitPos[1] += 0.015 - minHitY;
-  }
-
-  // Seed Voronoi fracture densest along the bottom ground-impact surface!
-  const localDown = norm3(qRotate(qConj(hitQuat), [0, -1, 0]));
-  const { shards } = shatterPoly(ch.cutPoly, localDown, carvePlan ? 0.20 : 0.13, ch.targetShards, rng);
-  if (shards.length === 0) {
-    ch.detonated = true;
-    gpu.clearCutSlot(ch.slotIdx);
-    return;
-  }
-
-  const flatShards: ShatterShard[] = [];
-  for (const s of shards) flatShards.push(s);
-  for (const s of shards) {
-    if (s.children) {
-      for (const kid of s.children) flatShards.push(kid);
-    }
-  }
-  ch.parentShards = shards;
-  ch.flatShards = flatShards;
-
-  const chunkCW = add3(hitPos, qRotate(hitQuat, ch.cutPoly.centroid));
-  const impactSpeed = Math.abs(hitVel[1]);
-  const impactBoost = Math.min(1.30, 0.62 + impactSpeed * 0.16);
-
-  let childCursor = shards.length;
-  const shardInputs: ShardBakeInput[] = [];
-
-  for (let i = 0; i < shards.length; i++) {
-    const s = shards[i];
-    const relWorld = qRotate(hitQuat, s.centroid);
-    const initPos: Vec3 = [
-      hitPos[0] + relWorld[0],
-      Math.max(0.024, hitPos[1] + relWorld[1]),
-      hitPos[2] + relWorld[2],
-    ];
-    const fromCenter = sub3(initPos, chunkCW);
-    const radXZ = norm3([fromCenter[0] + (rng() - 0.5) * 0.06, 0, fromCenter[2] + (rng() - 0.5) * 0.06]);
-    // Crisp, weighty dropped-crystal impact: sharp outward skitter along the floor with a lively low hop!
-    const f = cfg.explodeForce * 0.52 * impactBoost * (0.68 + rng() * 0.78);
-    const linVel: Vec3 = [
-      hitVel[0] * 0.48 + radXZ[0] * (1.15 * f) + (rng() - 0.5) * 0.56,
-      Math.max(0.24, 0.26 + rng() * 0.68 + impactSpeed * 0.12),
-      hitVel[2] * 0.48 + radXZ[2] * (1.15 * f) + (rng() - 0.5) * 0.56,
-    ];
-    const angVelShard: Vec3 = [
-      (rng() - 0.5) * 12.5,
-      (rng() - 0.5) * 12.5,
-      (rng() - 0.5) * 12.5,
-    ];
-
-    let children: ChildShardBakeInput[] | undefined;
-    if (s.children && s.children.length >= 2) {
-      children = s.children.map((kid) => ({
-        slotIndex: childCursor++,
-        hullVerts: kid.hullVerts,
-        localOffset: sub3(kid.centroid, s.centroid),
-        volume: kid.volume,
-      }));
-    }
-
-    shardInputs.push({
-      slotIndex: i,
-      hullVerts: s.hullVerts,
-      initPos,
-      initQuat: hitQuat,
-      linVel,
-      angVel: angVelShard,
-      volume: s.volume,
-      breakSpeed: 1.75 + rng() * 0.95,
-      children,
-    });
-  }
-
-  const bakeId = nextBakeId++;
-  ch.bakeId = bakeId;
-  fallingBakes.set(bakeId, ch);
-
-  const req: BakeRequest = {
-    id: bakeId,
-    totalSlots: flatShards.length,
-    shards: shardInputs,
-    staticObstacles: floorObstacles.slice(-MAX_FLOOR_OBSTACLES),
-    maxFrames: IS_MOBILE ? 210 : 260,
-    fps: 60,
-  };
-  worker.postMessage(req);
-}
-
-/** Detonate a falling crystal chunk the exact instant it hits the white studio floor! */
-function detonateFallingChunk(ch: FallingChunk) {
-  if (ch.detonated || !ch.bakedResp) return;
-  ch.detonated = true;
-
-  const bake = ch.bakedResp;
-  ch.bakedResp = null;
-
-  if (ch.slotIdx >= 0) {
-    gpu.clearCutSlot(ch.slotIdx);
-  }
-  const idx = fallingChunks.indexOf(ch);
-  if (idx >= 0) fallingChunks.splice(idx, 1);
-
-  if (ch.slotIdx >= 0) {
-    const rate = slowMode || shiftSlow ? 0.28 : 1.0;
-    sound.shatter(rate);
-
-    // Upward shower of glittering clear crystal splinters on floor impact!
-    const worldOrigins = ch.parentShards.map((s) => {
-      const rw = qRotate(ch.quat, s.centroid);
-      return [ch.worldPos[0] + rw[0], Math.max(0.02, ch.worldPos[1] + rw[1]), ch.worldPos[2] + rw[2]] as Vec3;
-    });
-    const localOrigins = ch.parentShards.map((s) => s.centroid);
-    burstSplinters(
-      worldOrigins,
-      localOrigins,
-      [ch.worldVel[0] * 0.38, 0.92, ch.worldVel[2] * 0.38],
-      260,
-      cfg.explodeForce * 0.78,
-      0.0017,
-      0.0068,
-      ch.gemId,
-    );
-  }
-
-  const totalSlots = ch.flatShards.length;
-  if (nextShardId + totalSlots > MAX_SHARDS) {
-    gpu.clearShards();
-    scatters.length = 0;
-    floorObstacles.length = 0;
-    nextShardId = 0;
-  }
-
-  const baseId = nextShardId;
-  nextShardId += totalSlots;
-
-  const meshVerts = triangulateShards(ch.flatShards, baseId);
-  gpu.addShardBatch(meshVerts, baseId, totalSlots, MAX_SHARD_BATCHES);
-
-  for (let i = 0; i < totalSlots; i++) {
-    const o = i * 7;
-    const py = bake.frames[o + 1];
-    const active = py > -100;
-    gpu.setShardPose(
-      baseId + i,
-      [bake.frames[o], active ? py : -999, bake.frames[o + 2]],
-      [bake.frames[o + 3], bake.frames[o + 4], bake.frames[o + 5], bake.frames[o + 6]],
-      active,
-      ch.gemId,
-    );
-  }
-  gpu.flushShardPoses(nextShardId);
-
-  scatters.push({
-    baseShardId: baseId,
-    numShards: totalSlots,
-    fps: bake.fps,
-    numFrames: bake.numFrames,
-    frames: bake.frames,
-    contacts: bake.contacts,
-    nextContact: 0,
-    elapsed: 0,
-    scrollZ: 0,
-    settled: false,
-    silent: ch.silent,
-    gemId: ch.gemId,
-    shards: ch.flatShards,
-  });
-}
-
-/** Immediately shatter a polyhedron mid-air (used for dramatic loss climax, combo bursts & silent Replay attract mode!). */
-function explodePolyMidAir(
-  poly: Poly,
-  pos: Vec3,
-  quat: Quat,
-  vel: Vec3,
-  gemId: number,
-  shardBudget: number,
-  forceScale = 1.0,
-  silent = false,
-) {
-  const { shards } = shatterPoly(poly, [0, 1, 0], 0, shardBudget, rng);
-  if (shards.length === 0) return;
-
-  const flatShards: ShatterShard[] = [];
-  for (const s of shards) flatShards.push(s);
-  for (const s of shards) {
-    if (s.children) {
-      for (const kid of s.children) flatShards.push(kid);
-    }
-  }
-
-  const chunkCW = add3(pos, qRotate(quat, poly.centroid));
-  let childCursor = shards.length;
-  const shardInputs: ShardBakeInput[] = [];
-
-  for (let i = 0; i < shards.length; i++) {
-    const s = shards[i];
-    const relWorld = qRotate(quat, s.centroid);
-    const initPos: Vec3 = [pos[0] + relWorld[0], Math.max(0.04, pos[1] + relWorld[1]), pos[2] + relWorld[2]];
-    const fromC = sub3(initPos, chunkCW);
-    const rad = len3(fromC) > 1e-4 ? norm3(fromC) : norm3([rng() - 0.5, rng() - 0.3, rng() - 0.5]);
-    const f = cfg.explodeForce * forceScale * (1.05 + rng() * 0.95);
-    const linVel: Vec3 = [
-      vel[0] * 0.3 + rad[0] * f * 1.45 + (rng() - 0.5) * 1.2,
-      vel[1] * 0.25 + rad[1] * f * 1.15 + 0.95 + rng() * 1.1,
-      vel[2] * 0.3 + rad[2] * f * 1.45 + (rng() - 0.5) * 1.2,
-    ];
-    let children: ChildShardBakeInput[] | undefined;
-    if (s.children && s.children.length >= 2) {
-      children = s.children.map((kid) => ({
-        slotIndex: childCursor++,
-        hullVerts: kid.hullVerts,
-        localOffset: sub3(kid.centroid, s.centroid),
-        volume: kid.volume,
-      }));
-    }
-    shardInputs.push({
-      slotIndex: i,
-      hullVerts: s.hullVerts,
-      initPos,
-      initQuat: quat,
-      linVel,
-      angVel: [(rng() - 0.5) * 20, (rng() - 0.5) * 20, (rng() - 0.5) * 20],
-      volume: s.volume,
-      breakSpeed: 1.05 + rng() * 0.85,
-      children,
-    });
-  }
-
-  burstSplinters(
-    shards.map((s) => {
-      const rw = qRotate(quat, s.centroid);
-      return [pos[0] + rw[0], Math.max(0.03, pos[1] + rw[1]), pos[2] + rw[2]] as Vec3;
-    }),
-    shards.map((s) => s.centroid),
-    [0, silent ? 0.52 : 1.2, 0],
-    silent ? 44 : 260,
-    cfg.explodeForce * (silent ? 0.45 : 1.65),
-    0.0018,
-    silent ? 0.0060 : 0.0082,
-    gemId,
-  );
-
-  // Use a one-shot FallingChunk marked hitGroundWaiting so worker.onmessage immediately launches its scatter!
-  const fakeChunk: FallingChunk = {
-    slotIdx: -1,
-    cutPoly: poly,
-    worldPos: [...pos] as Vec3,
-    worldVel: [...vel] as Vec3,
-    quat: [...quat] as Quat,
-    angVel: [0, 0, 0],
-    targetShards: shardBudget,
-    gemId,
-    bakeStarted: true,
-    bakeId: 0,
-    flatShards,
-    parentShards: shards,
-    bakedResp: null,
-    hitGroundWaiting: true,
-    detonated: false,
-    silent,
-  };
-  const bakeId = nextBakeId++;
-  fakeChunk.bakeId = bakeId;
-  fallingBakes.set(bakeId, fakeChunk);
-
-  worker.postMessage({
-    id: bakeId,
-    totalSlots: flatShards.length,
-    shards: shardInputs,
-    staticObstacles: floorObstacles.slice(-MAX_FLOOR_OBSTACLES),
-    maxFrames: IS_MOBILE ? 210 : 250,
-    fps: 60,
-  } as BakeRequest);
-}
-
-/** Dramatic Lose Trigger: ALL PAUSES -> SCREEN SHAKES -> ALL EXPLODES! */
-function triggerGameFail(reason: string) {
-  if (gamePhase === 'failing' || gamePhase === 'lost') return;
-  gamePhase = 'failing';
-  failReason = reason;
-  failFreezeTimer = 0.42;
-  shakeTimer = 0.82;
-  shakeAmp = 0.068;
-  failFlash = 1.0;
-  sound.wake();
-  sound.failFreeze();
-  sound.setMusicDucked(true);
-  hideBanner();
-  updateActionUI();
-}
-
-/** Climax of loss freeze: EVERY crystal and falling piece on screen explodes simultaneously! */
-function explodeEverythingNow() {
-  const totalPieces = flyingCrystals.length + fallingChunks.length;
-  const budget = Math.max(22, Math.min(54, Math.round(130 / Math.max(1, totalPieces))));
-
-  // Explode every flying crystal (colored gems & poisoned black diamonds!)
-  for (const fc of [...flyingCrystals]) {
-    gpu.clearCutSlot(fc.slotIdx);
-    explodePolyMidAir(fc.poly, fc.pos, fc.quat, fc.vel, fc.gemId, budget);
-  }
-  flyingCrystals.length = 0;
-
-  // Explode every tumbling cut half currently in the air
-  for (const ch of [...fallingChunks]) {
-    if (ch.detonated) continue;
-    gpu.clearCutSlot(ch.slotIdx);
-    if (ch.bakedResp) {
-      detonateFallingChunk(ch);
-    } else {
-      ch.detonated = true;
-      explodePolyMidAir(ch.cutPoly, ch.worldPos, ch.quat, ch.worldVel, ch.gemId, budget);
-    }
-  }
-  fallingChunks.length = 0;
-
-  // Even if the missed crystal already fell off-screen and nothing else was visible, burst a shockwave from bottom center!
-  if (totalPieces === 0) {
-    burstSplinters(
-      [[0, 0.12, 0]],
-      [[0, 0, 0]],
-      [0, 2.2, 0],
-      380,
-      3.4,
-      0.0022,
-      0.0085,
-      GEM_BLACK,
-    );
-  }
-
-  sound.bombExplode();
-  sound.shatter(0.68);
-  shakeTimer = Math.max(shakeTimer, 0.36);
-  shakeAmp = Math.max(shakeAmp, 0.055);
-  gamePhase = 'lost';
-  replayPending = false;
-  replayDelayTimer = 0;
-  attractGems.length = 0;
-  attractSpawnTimer = 0.85; // brief beat after explosion, then meditative slowly falling gems begin!
-  syncIntroMusic(3.0);
-  sound.setMusicDucked(true);
-  showReplayBanner();
-
-  updateActionUI();
-}
-
-/** Start (or retry) a deterministic level 1..1000 cleanly! */
-function startLevel(lv: number, resetScore = false) {
-  currentLevel = Math.max(1, Math.min(MAX_LEVEL, Math.floor(lv)));
-  if (resetScore) {
-    score = 0;
-    blitzTier = 0;
-    lastComboAt = -99999;
-  }
-
-  pending = null;
-  bakingCutVisual = null;
-  inFlightBakes.clear();
-  flyingCrystals.length = 0;
-  backdropGems.length = 0;
-  attractGems.length = 0;
-  fallingChunks.length = 0;
-  fallingBakes.clear();
-  callouts.length = 0;
-  gpu.clearAllCutSlots();
-  blockParts = [];
-  gpu.setMainBlocks([]);
-
-  levelPlan = buildLevel(currentLevel);
-  levelTime = 0;
-  nextThrowIdx = 0;
-  nextWarnIdx = 0;
-  nextPopIdx = 0;
-  gamePhase = 'playing';
-  failFreezeTimer = 0;
-  clearWaitTimer = 0;
-  replayPending = false;
-  replayDelayTimer = 0;
-  hitStopTimer = 0;
-  strokeMultiCount = 0;
-  strokeHitIds.clear();
-  strokeLastHitAt = -99999;
-
-  hideBanner();
-  sound.setMusicDucked(false);
-  syncLevelMusic(currentLevel, 2.6);
-  updateActionUI();
-}
-
-/** Spawn one deterministic ThrowSpec from the active LevelPlan, scaled cleanly to the viewport width & depth! */
-function spawnScheduledThrow(th: ThrowSpec) {
-  const { eyeZ, liftY, stageHalfW, spawnY, portraitFactor } = getTossStageLayout();
-  const trng = mulberry32(th.seed);
-  const poly = makeCrystalPoly(CRYSTAL_SIZE, th.variant);
-  const slotIdx = allocCutSlot();
-
-  // Assign a tight foreground depth lane so every gem and its falling halves break consistently on the lower floor underneath
-  const zCandidates = [0.16, 0.04, 0.28, -0.08, 0.38];
-  let z0 = zCandidates[0];
-  let bestClearance = -1;
-  for (const zc of zCandidates) {
-    let minDz = Infinity;
-    for (const other of flyingCrystals) {
-      const dz = Math.abs(zc - other.pos[2]);
-      if (dz < minDz) minDz = dz;
-    }
-    if (minDz >= 0.22) {
-      z0 = zc;
-      break;
-    }
-    if (minDz > bestClearance) {
-      bestClearance = minDz;
-      z0 = zc;
-    }
-  }
-
-  // Compensate for perspective depth foreshortening so gems in back depth lanes still span the exact same full screen width!
-  const zScale = Math.max(0.75, (eyeZ - z0) / eyeZ);
-  const x0 = th.lane * stageHalfW * zScale;
-  const xApex = th.targetLane * stageHalfW * zScale;
-  const y0 = spawnY;
-  const apexNorm = Math.max(0, Math.min(1, (th.apex - 0.74) / 0.42));
-  const apex = th.apex + liftY + portraitFactor * (th.poisoned ? 0.04 + apexNorm * 0.14 : 0.04 + apexNorm * 0.36);
-  const effGravity = th.gravity * (1 + portraitFactor * 0.28);
-  const vy0 = Math.sqrt(2 * effGravity * (apex - y0));
-  const tApex = vy0 / effGravity;
-  const vx0 = (xApex - x0) / Math.max(0.25, tApex);
-  const vz0 = 0;
-
-  const pos: Vec3 = [x0, y0, z0];
-  const vel: Vec3 = [vx0, vy0, vz0];
-  const quat = qNorm(
-    qMul(
-      qFromAxisAngle([0, 1, 0], (trng() - 0.5) * Math.PI * 1.4),
-      qMul(
-        qFromAxisAngle([1, 0, 0], (trng() - 0.5) * 0.85),
-        qFromAxisAngle([0, 0, 1], (trng() - 0.5) * 0.65),
-      ),
-    ),
-  );
-  const spinAxis = norm3([(trng() - 0.5) * 1.6, 0.5 + trng() * 1.1, (trng() - 0.5) * 1.4]);
-  const angVel = scale3(spinAxis, th.spinSpeed);
-
-  gpu.setCutSlot(
-    slotIdx,
-    {
-      verts: th.poisoned ? triangulateBombPoly(poly, th.seed) : triangulatePoly(poly),
-      planes: polyPlanes(poly),
-      crackVerts: new Float32Array(0),
-      surfaceCrackVerts: new Float32Array(0),
-    },
-    pos,
-    quat,
-    th.gemId,
-  );
-
-  flyingCrystals.push({
-    id: nextCrystalId++,
-    slotIdx,
-    poly,
-    startVol: Math.max(0.01, poly.volume),
-    pos,
-    vel,
-    quat,
-    angVel,
-    gravity: effGravity,
-    poisoned: th.poisoned,
-    gemId: th.gemId,
-    slices: 0,
-    lastSlicedAt: -1000,
-    swipeEntered: false,
-    swipeDist: 0,
-    enterX: 0,
-    enterY: 0,
-  });
-
-  // Poisoned Black Diamonds keep their darker obsidian launch whoosh; colored gems already snapped ahead of launch!
-  if (th.poisoned) {
-    const launchPan = Math.max(-0.85, Math.min(0.85, (x0 / Math.max(0.25, stageHalfW)) * 0.78));
-    sound.launch(launchPan, true);
-  }
-}
-
-/** Spawn a solid tumbling crystal chunk that falls under gravity and explodes ONLY on ground impact! */
-function spawnFallingCrystalChunk(
-  cutPoly: Poly,
-  livePos: Vec3,
-  liveQuat: Quat,
-  liveVel: Vec3,
-  liveAngVel: Vec3,
-  pushWorld: Vec3,
-  section: Vec3[],
-  targetShards: number,
-  isBallistic: boolean,
-  sparkCount: number,
-  gemId = 0,
-) {
-  const rawVel: Vec3 = isBallistic
-    ? add3(liveVel, add3(scale3(pushWorld, 0.72), [0, 0.22, 0]))
-    : add3(scale3(pushWorld, 0.85), [0, 0.36, 0]);
-  // Keep ballistic cut halves falling straight down onto the foreground floor instead of flinging far back in -Z from perspective-tilted slice normals!
-  const initVel: Vec3 = isBallistic
-    ? [rawVel[0], rawVel[1], Math.max(-0.10, Math.min(0.10, liveVel[2] * 0.20 + pushWorld[2] * 0.12))]
-    : rawVel;
-  const kickAxis = cross3(pushWorld, [0, 1, 0]);
-  const kLen = len3(kickAxis);
-  const initAngVel: Vec3 = add3(
-    isBallistic ? scale3(liveAngVel, 0.75) : [0, 0, 0],
-    kLen > 1e-3
-      ? add3(scale3(kickAxis, 3.2 / kLen), [(rng() - 0.5) * 2.2, (rng() - 0.5) * 2.2, (rng() - 0.5) * 2.2])
-      : [(rng() - 0.5) * 4.5, (rng() - 0.5) * 4.5, (rng() - 0.5) * 4.5],
-  );
-
-  const slotIdx = allocCutSlot();
-  const initPos: Vec3 = add3(livePos, scale3(pushWorld, 0.012));
-  const initQuat: Quat = [...liveQuat] as Quat;
-  gpu.setCutSlot(
-    slotIdx,
-    {
-      verts: triangulatePoly(cutPoly),
-      planes: polyPlanes(cutPoly),
-      crackVerts: new Float32Array(0),
-      surfaceCrackVerts: new Float32Array(0),
-    },
-    initPos,
-    initQuat,
-    gemId,
-  );
-
-  fallingChunks.push({
-    slotIdx,
-    cutPoly,
-    worldPos: initPos,
-    worldVel: initVel,
-    quat: initQuat,
-    angVel: initAngVel,
-    targetShards,
-    gemId,
-    bakeStarted: false,
-    bakeId: 0,
-    flatShards: [],
-    parentShards: [],
-    bakedResp: null,
-    hitGroundWaiting: false,
-    detonated: false,
-  });
-
-  const sectionWorld = section.map((pt) => add3(livePos, qRotate(liveQuat, pt)));
-  burstSplinters(
-    sectionWorld.length > 0 ? sectionWorld : [add3(livePos, qRotate(liveQuat, cutPoly.centroid))],
-    section.length > 0 ? section : [cutPoly.centroid],
-    add3(isBallistic ? scale3(liveVel, 0.45) : [0, 0, 0], add3(scale3(pushWorld, 0.95), [0, 0.28, 0])),
-    sparkCount,
-    1.05,
-    0.0018,
-    0.0068,
-    gemId,
-  );
-}
-
-/** Slice one airborne FlyingCrystal along the 3D plane of the swipe segment (x0,y0) -> (x1,y1)! */
-function sliceFlyingCrystal(fc: FlyingCrystal, x0: number, y0: number, x1: number, y1: number, nowMs: number): boolean {
-  if (gamePhase !== 'playing') return false;
-
-  // POISONED BLACK DIAMOND -> instant dramatic loss (all pauses -> screen shakes -> all explodes)!
-  if (fc.poisoned) {
-    slashFlash = 1.0;
-    triggerGameFail('Hit a black diamond');
-    return true;
-  }
-
-  const wp = swipeToWorldPlaneAt(x0, y0, x1, y1, fc.pos);
-  if (!wp) return false;
-
-  const invQ = qConj(fc.quat);
-  const localPlanes: Plane[] = [{ n: norm3(qRotate(invQ, wp.n)), d: wp.d }];
-  if (freeSym && wp.d > 0.012) {
-    const n2: Vec3 = [-wp.n[0], -wp.n[1], -wp.n[2]];
-    localPlanes.push({ n: norm3(qRotate(invQ, n2)), d: wp.d });
-  }
-
-  let kept: Poly | null = fc.poly;
-  const cutCandidates: Array<{ cutPoly: Poly; localN: Vec3; localD: number; localPush: Vec3; section: Vec3[] }> = [];
-
-  for (const pl of localPlanes) {
-    if (!kept) break;
-    const sp = splitPoly(kept, pl.n, pl.d);
-    if (sp.neg && sp.pos && sp.neg.volume > 0.00005 && sp.pos.volume > 0.00005) {
-      const distNeg = len3(sp.neg.centroid);
-      const distPos = len3(sp.pos.centroid);
-      if (distPos >= distNeg) {
-        kept = sp.neg;
-        cutCandidates.push({ cutPoly: sp.pos, localN: pl.n, localD: pl.d, localPush: pl.n, section: sp.section });
-      } else {
-        kept = sp.pos;
-        const invN: Vec3 = [-pl.n[0], -pl.n[1], -pl.n[2]];
-        cutCandidates.push({ cutPoly: sp.neg, localN: invN, localD: -pl.d, localPush: invN, section: sp.section });
-      }
-    }
-  }
-
-  if (cutCandidates.length === 0 || !kept) return false;
-
-  sound.wake();
-  sound.cleave(0.14, false);
-  slashFlash = 1.0;
-  hitStopTimer = 0.028;
-  fc.slices++;
-  fc.lastSlicedAt = nowMs;
-
-  const livePos: Vec3 = [...fc.pos] as Vec3;
-  const liveQuat: Quat = [...fc.quat] as Quat;
-  const liveVel: Vec3 = [...fc.vel] as Vec3;
-  const liveAngVel: Vec3 = [...fc.angVel] as Vec3;
-  const pan = Math.max(-1, Math.min(1, livePos[0] * 0.9));
-
-  // --- FRUIT NINJA SCORING ---
-  // 1) Base hit: +1 per gem (in the gem's jewel color).
-  // 2) Same-direction Combo (3+ gems in one swipe): +N bonus flushed when the swipe ends / turns / times out.
-  // 3) Precision Critical (tight surgical dead-center cleave <= 8.5mm): +10 CRITICAL!
-  // 4) Jewel Cutter Extra Cut (max 2x slices per gem): +1!
-  const isCritical = wp.d < 0.0085 && !freeSym && fc.slices === 1;
-  if (fc.slices === 1) {
-    if (!strokeHitIds.has(fc.id)) {
-      strokeHitIds.add(fc.id);
-      strokeMultiCount++;
-      strokeLastHitAt = nowMs;
-      strokeLastPos = livePos;
-      strokeLastGemId = fc.gemId;
-    }
-    if (isCritical) {
-      sound.comboChime(4, pan);
-      addScore(11, livePos, 'CRITICAL', '+10', true, fc.gemId);
-    } else {
-      addScore(1, livePos, '+1', undefined, false, fc.gemId);
-    }
-  } else {
-    sound.comboChime(fc.slices + 1, pan);
-    addScore(1, livePos, `CUT ×${fc.slices}`, '+1', true, fc.gemId);
-  }
-
-// Dead-center bullseye, 2nd cut cap (max 2x slices per gem), OR small remaining core -> split BOTH halves cleanly and send both tumbling to explode on the ground!
-  const isBullseye = wp.d < 0.030 && !freeSym;
-  const finished = isBullseye || fc.slices >= 2 || kept.volume < fc.startVol * 0.25;
-
-  if (finished) {
-    const primary = cutCandidates[0];
-    const oppN: Vec3 = [-primary.localN[0], -primary.localN[1], -primary.localN[2]];
-    cutCandidates.push({
-      cutPoly: kept,
-      localN: oppN,
-      localD: -primary.localD,
-      localPush: oppN,
-      section: primary.section,
-    });
-    gpu.clearCutSlot(fc.slotIdx);
-    const idx = flyingCrystals.indexOf(fc);
-    if (idx >= 0) flyingCrystals.splice(idx, 1);
-  } else {
-    // Surviving crystal piece stays aloft with a crisp juggle pop so you can earn Jewel Cutter extra cuts!
-    fc.poly = kept;
-    gpu.setCutSlot(
-      fc.slotIdx,
-      {
-        verts: triangulatePoly(kept),
-        planes: polyPlanes(kept),
-        crackVerts: new Float32Array(0),
-        surfaceCrackVerts: new Float32Array(0),
-      },
-      fc.pos,
-      fc.quat,
-      fc.gemId,
-    );
-    const { stageHalfW, liftY } = getTossStageLayout();
-    const mainPushW = norm3(qRotate(liveQuat, cutCandidates[0].localPush));
-    const targetJuggleY = Math.min(1.12 + liftY, Math.max(fc.pos[1] + 0.18, 0.86 + liftY));
-    const juggleVy = Math.sqrt(2 * fc.gravity * Math.max(0.10, targetJuggleY - fc.pos[1]));
-    const pullX = Math.abs(fc.pos[0]) > stageHalfW * 0.7 ? -fc.pos[0] * 0.65 : -fc.pos[0] * 0.28;
-    fc.vel = [
-      fc.vel[0] * 0.45 + pullX - mainPushW[0] * 0.22,
-      juggleVy,
-      fc.vel[2] * 0.25 - mainPushW[2] * 0.10,
-    ];
-    const kickAxis = cross3(mainPushW, [0, 1, 0]);
-    const kLen = len3(kickAxis);
-    if (kLen > 1e-3) {
-      fc.angVel = add3(scale3(fc.angVel, 0.7), scale3(kickAxis, 2.2 / kLen));
-    }
-  }
-
-  // Keep shard budget balanced across multi-crystal waves so large salvos stay silky 60fps!
-  const perChunkBudget = Math.round(cfg.shardCount * (cutCandidates.length > 1 ? 0.46 : 0.64));
-  for (const c of cutCandidates) {
-    const volRatio = Math.min(1.22, Math.max(0.42, Math.pow(c.cutPoly.volume / 0.0075, 0.62)));
-    const targetShards = Math.round(perChunkBudget * volRatio);
-    const pushWorld = norm3(qRotate(liveQuat, c.localPush));
-    spawnFallingCrystalChunk(
-      c.cutPoly,
-      livePos,
-      liveQuat,
-      liveVel,
-      liveAngVel,
-      pushWorld,
-      c.section,
-      targetShards,
-      true,
-      cutCandidates.length > 1 ? 34 : 48,
-      fc.gemId,
-    );
-  }
-
-  updateActionUI();
-  return true;
-}
-
-/**
- * STAGE 1: Execute a slice along `customWorldPlane` (from Fruit Ninja swipe!) or the next Carve step!
- * If a previous piece is still cracking, immediately bursts it so rapid combo slashes never stall!
- */
-function executeSlice(customWorldPlane?: { n: Vec3; d: number } | null): boolean {
-  // Rapid combo slash: if a previous cut is still cracking, shatter it immediately!
-  if (pending) {
-    triggerShatter();
-  }
-
-  if (carvePlan && carveStepIdx >= carvePlan.steps.length) {
-    resetBlock();
-    return true;
-  }
-
-  if (blockParts.length === 0) return false;
-
-  sound.wake();
-
-  const cutCandidates: Array<{ cutPoly: Poly; localN: Vec3; localD: number; localPush: Vec3; section: Vec3[] }> = [];
-
-  if (carvePlan) {
-    const step = carvePlan.steps[carveStepIdx];
-    carveStepIdx++;
-
-    if (step.kind === 'plane') {
-      let currentParts = [...blockParts];
-      for (const pl of step.planes) {
-        const nextKept: Poly[] = [];
-        for (const bp of currentParts) {
-          const sp = splitPoly(bp, pl.n, pl.d);
-          if (sp.neg && sp.pos && sp.neg.volume > 0.00012 && sp.pos.volume > 0.00012) {
-            nextKept.push(sp.neg);
-            cutCandidates.push({
-              cutPoly: sp.pos,
-              localN: pl.n,
-              localD: pl.d,
-              localPush: pl.n,
-              section: sp.section,
-            });
-          } else {
-            nextKept.push(sp.neg ?? bp);
+/** What the cracks have cut loose, worked out on copies of the panes: the pieces, cut smaller, and where the
+ *  blows were. Nothing of it is seen until the shock makes the copies the panes. */
+interface Cut { cell: Uint8ClampedArray; x: number; y: number; w: number; h: number; part: Uint8ClampedArray }
+interface Loose { parts: { L: Layer; pane: Pane; set: ShardSet; cut?: Cut; cracks?: number[] }[]; set: ShardSet; impacts: [number, number, number][] }
+/** It is a tenth of a second of work for one pane and two for three, so it comes in steps: after a bullet a few
+ *  milliseconds of it at a time, with the page's turn in between (`pump`), and the picture never stops for it. */
+function* loosenSteps(over?: Map<Layer, Hit>): Generator<void, Loose | null> {
+  if (state !== 'intact') return null;
+  const paneOf = (l: Layer) => over?.get(l)?.pane ?? l.pane; // (a plan's panes are not the panes yet)
+  const parts: Loose['parts'] = [];
+  const impacts: [number, number, number][] = [];
+  const never = 1e9; // the new cuts are inside pieces that leave: they are only ever seen as shard edges
+  for (const L of layers) {
+    const src = paneOf(L);
+    if (!L.standing || !src.impacts.length) continue;
+    const copy = src.clone();
+    yield;
+    const gone = (loop: number[]) => loopGone(L, loop, copy);
+    const held = (loop: number[]) => taped(L, loop, copy);
+    const fixed = (loop: number[]) => gone(loop) || held(loop) >= 0;
+    let parentOf: ((x: number, y: number) => number) | undefined;
+    if (!L.tempered) { // (dice are small enough as they are)
+      yield* copy.finishSteps(never, V.shardArea / 1e4, 0, true, fixed);
+      if (V.again > 0) {
+        // a second and finer cut inside the first: what each shard will break into where it lands hard.
+        // Which shard a piece is of is asked of the first cut's outlines, the smallest that holds it
+        const polys = copy.faces().filter((loop) => !fixed(loop)).map((loop) => {
+          const p = loop.flatMap((u) => [copy.nx[u], copy.ny[u]]);
+          let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+          for (let i = 0; i < p.length; i += 2) { x0 = Math.min(x0, p[i]); x1 = Math.max(x1, p[i]); y0 = Math.min(y0, p[i + 1]); y1 = Math.max(y1, p[i + 1]); }
+          return { a: copy.area(loop), p, x0, y0, x1, y1 };
+        }).sort((u, v) => u.a - v.a);
+        polys.pop(); // (the largest is the pane that stays)
+        // what a simulation costs goes by how many pieces there are, far more than by anything else: with a lot
+        // of glass loose the pieces are larger, so that there are never more than the worker keeps up with
+        let loose = 0;
+        for (const q of polys) loose += q.a;
+        const budget = V.most / Math.max(1, layers.filter((l) => l.standing && !l.tempered && paneOf(l).impacts.length).length); // (shared by the panes that were hit)
+        yield;
+        yield* copy.finishSteps(never, Math.max(V.pieces / 1e4, (2 * loose) / Math.max(1, budget - polys.length)), 0, true, fixed);
+        parentOf = (x, y) => {
+          for (let k = 0; k < polys.length; k++) {
+            const q = polys[k], p = q.p;
+            if (x < q.x0 || x > q.x1 || y < q.y0 || y > q.y1) continue;
+            let inside = false;
+            for (let i = 0, j = p.length - 2; i < p.length; j = i, i += 2) if ((p[i + 1] > y) !== (p[j + 1] > y) && x < ((p[j] - p[i]) * (y - p[i + 1])) / (p[j + 1] - p[i + 1]) + p[i]) inside = !inside;
+            if (inside) return k;
           }
-        }
-        currentParts = nextKept;
-      }
-      if (currentParts.length > 0) blockParts = currentParts;
-    } else {
-      blockParts = step.nextParts;
-      for (const ch of step.chunks) {
-        cutCandidates.push({
-          cutPoly: ch.poly,
-          localN: ch.cutPlane.n,
-          localD: ch.cutPlane.d,
-          localPush: norm3(ch.pushDir),
-          section: [],
-        });
+          return -1;
+        };
       }
     }
-  } else {
-    if (!customWorldPlane) return false;
-    const invQ = qConj(blockQuat);
-    const localPlanes: Plane[] = [{ n: norm3(qRotate(invQ, customWorldPlane.n)), d: customWorldPlane.d }];
-    if (freeSym && customWorldPlane.d > 0.015) {
-      const n2: Vec3 = [-customWorldPlane.n[0], -customWorldPlane.n[1], -customWorldPlane.n[2]];
-      localPlanes.push({ n: norm3(qRotate(invQ, n2)), d: customWorldPlane.d });
+    yield;
+    const set = yield* buildShardsSteps(copy, L.x, L.y, true, gone, L.i, L.z, L.tempered, held, L.i * 100, parentOf);
+    yield;
+    if (!set.count) continue;
+    // and the pane that stays, as it will be: its part of the mask with the pieces cut out, and its cracks
+    // without the ones between two pieces that leave. (A pane with nothing left has neither to keep)
+    let cut: Cut | undefined, cracks: number[] | undefined;
+    if (set.kept) {
+      cut = cutCell(L, set, over?.get(L)?.patch);
+      yield;
+      cracks = renderer.buildCracks(L.i, copy, lostCracks(L, copy, cut.cell));
+      yield;
     }
-
-    let currentParts = [...blockParts];
-    for (const pl of localPlanes) {
-      const nextKept: Poly[] = [];
-      for (const bp of currentParts) {
-        const sp = splitPoly(bp, pl.n, pl.d);
-        if (sp.neg && sp.pos && sp.neg.volume > 0.00005 && sp.pos.volume > 0.00005) {
-          // Remove the piece furthest away from center (0, 0, 0)!
-          const distNeg = len3(sp.neg.centroid);
-          const distPos = len3(sp.pos.centroid);
-          if (distPos >= distNeg) {
-            nextKept.push(sp.neg);
-            cutCandidates.push({ cutPoly: sp.pos, localN: pl.n, localD: pl.d, localPush: pl.n, section: sp.section });
-          } else {
-            nextKept.push(sp.pos);
-            const invN: Vec3 = [-pl.n[0], -pl.n[1], -pl.n[2]];
-            cutCandidates.push({ cutPoly: sp.neg, localN: invN, localD: -pl.d, localPush: invN, section: sp.section });
-          }
-        } else {
-          nextKept.push(bp);
-        }
-      }
-      currentParts = nextKept;
-    }
-    if (currentParts.length > 0) blockParts = currentParts;
+    parts.push({ L, pane: copy, set, cut, cracks });
+    for (const im of src.impacts) impacts.push([im.x + L.x, im.y + L.y, L.z]);
   }
-
-  if (cutCandidates.length === 0) {
-    updateLivePreview();
-    updateActionUI();
-    return false;
-  }
-
-  cutCandidates.sort((a, b) => b.cutPoly.volume - a.cutPoly.volume);
-  const chosen = cutCandidates.slice(0, 2);
-
-  const livePos: Vec3 = [...blockPos] as Vec3;
-  const liveQuat: Quat = [...blockQuat] as Quat;
-  const liveVel: Vec3 = [...blockVel] as Vec3;
-  uploadMainBlocks();
-
-  const perChunkBudget = chosen.length > 1 ? Math.round(cfg.shardCount * 0.62) : cfg.shardCount;
-  const isBallistic = false;
-
-  // Ground-explosion mode (default when Auto is ON): severed crystal halves stay intact while tumbling
-  // through the air under gravity and ONLY explode the exact moment they slam into the studio floor!
-  if (EXPLODE_ON_GROUND && autoShatter) {
-    slashFlash = 1.0;
-    sound.cleave(0.14, false);
-
-    for (let ci = 0; ci < chosen.length; ci++) {
-      const c = chosen[ci];
-      const refVol = carvePlan ? 0.026 : 0.0075;
-      const volRatio = Math.min(1.45, Math.max(0.42, Math.pow(c.cutPoly.volume / refVol, 0.65)));
-      const targetShards = Math.round(perChunkBudget * volRatio);
-      const pushWorld = norm3(qRotate(liveQuat, c.localPush));
-
-      // Crisp clean separation velocity + tumbling spin as the severed crystal falls toward the floor
-      const initVel: Vec3 = isBallistic
-        ? add3(liveVel, add3(scale3(pushWorld, 0.72), [0, 0.24, 0]))
-        : add3(scale3(pushWorld, 0.85), [0, 0.36, 0]);
-      const kickAxis = cross3(pushWorld, [0, 1, 0]);
-      const kLen = len3(kickAxis);
-      const initAngVel: Vec3 = add3(
-        isBallistic ? scale3(blockAngVel, 0.75) : [0, 0, 0],
-        kLen > 1e-3
-          ? add3(scale3(kickAxis, 3.2 / kLen), [(rng() - 0.5) * 2.2, (rng() - 0.5) * 2.2, (rng() - 0.5) * 2.2])
-          : [(rng() - 0.5) * 4.5, (rng() - 0.5) * 4.5, (rng() - 0.5) * 4.5],
-      );
-
-      const slotIdx = allocCutSlot();
-      const initPos: Vec3 = add3(livePos, scale3(pushWorld, 0.012));
-      const initQuat: Quat = [...liveQuat] as Quat;
-      gpu.setCutSlot(
-        slotIdx,
-        {
-          verts: triangulatePoly(c.cutPoly),
-          planes: polyPlanes(c.cutPoly),
-          crackVerts: new Float32Array(0),
-          surfaceCrackVerts: new Float32Array(0),
-        },
-        initPos,
-        initQuat,
-      );
-
-      fallingChunks.push({
-        slotIdx,
-        cutPoly: c.cutPoly,
-        worldPos: initPos,
-        worldVel: initVel,
-        quat: initQuat,
-        angVel: initAngVel,
-        targetShards,
-        gemId: 0,
-        bakeStarted: false,
-        bakeId: 0,
-        flatShards: [],
-        parentShards: [],
-        bakedResp: null,
-        hitGroundWaiting: false,
-        detonated: false,
-      });
-
-      // Tiny razor-spark spray right along the diamond cleave seam
-      const sectionWorld = c.section.map((pt) => add3(livePos, qRotate(liveQuat, pt)));
-      burstSplinters(
-        sectionWorld.length > 0 ? sectionWorld : [add3(livePos, qRotate(liveQuat, c.cutPoly.centroid))],
-        c.section.length > 0 ? c.section : [c.cutPoly.centroid],
-        add3(isBallistic ? scale3(liveVel, 0.45) : [0, 0, 0], add3(scale3(pushWorld, 0.95), [0, 0.30, 0])),
-        chosen.length > 1 ? 45 : 65,
-        1.05,
-        0.0020,
-        0.0075,
-      );
-    }
-
-    updateActionUI();
-    return true;
-  }
-
-  const pendingChunks: PendingChunk[] = [];
-  const uploads: CutPieceUpload[] = [];
-  const flatShards: ShatterShard[] = [];
-  const parentChunkIdx: number[] = [];
-
-  for (let ci = 0; ci < chosen.length; ci++) {
-    const c = chosen[ci];
-    const volRatio = Math.min(1.45, Math.max(0.38, Math.pow(c.cutPoly.volume / 0.026, 0.7)));
-    const targetShards = Math.round(perChunkBudget * volRatio);
-    const { shards, crackFaces, surfaceCracks } = shatterPoly(c.cutPoly, c.localN, c.localD, targetShards, rng);
-
-    const pushWorld = norm3(qRotate(liveQuat, c.localPush));
-    const chunkVel: Vec3 = isBallistic
-      ? add3(liveVel, add3(scale3(pushWorld, 0.85), [0, 0.32, 0]))
-      : [0, 0, 0];
-
-    pendingChunks.push({
-      cutPoly: c.cutPoly,
-      shards,
-      localPushDir: c.localPush,
-      worldPos: [...livePos] as Vec3,
-      worldVel: chunkVel,
-      ballistic: isBallistic,
-    });
-    uploads.push({
-      verts: triangulatePoly(c.cutPoly),
-      planes: polyPlanes(c.cutPoly),
-      crackVerts: crackleOn ? triangulateCracks(crackFaces) : new Float32Array(0),
-      surfaceCrackVerts: crackleOn ? triangulateSurfaceCracks(surfaceCracks) : new Float32Array(0),
-    });
-
-    const sectionWorld = c.section.map((pt) => add3(livePos, qRotate(liveQuat, pt)));
-    burstSplinters(
-      sectionWorld.length > 0 ? sectionWorld : [add3(livePos, qRotate(liveQuat, c.cutPoly.centroid))],
-      c.section.length > 0 ? c.section : [c.cutPoly.centroid],
-      add3(isBallistic ? scale3(liveVel, 0.5) : [0, 0, 0], add3(scale3(pushWorld, 1.05), [0, 0.35, 0])),
-      chosen.length > 1 ? 85 : 130,
-      1.2,
-      0.0026,
-      0.009,
-    );
-  }
-
-  for (let ci = 0; ci < pendingChunks.length; ci++) {
-    for (const s of pendingChunks[ci].shards) {
-      flatShards.push(s);
-      parentChunkIdx.push(ci);
-    }
-  }
-  for (const ch of pendingChunks) {
-    for (const s of ch.shards) {
-      if (s.children) {
-        for (const kid of s.children) flatShards.push(kid);
-      }
-    }
-  }
-
-  const crackDur = crackleOn ? (isBallistic ? Math.min(0.20, cfg.crackDuration) : cfg.crackDuration) : 0.001;
-  slashFlash = 1.0;
-
-  const cutSpinKick = isBallistic ? add3(blockAngVel, [(rng() - 0.5) * 3.5, (rng() - 0.5) * 3.5, (rng() - 0.5) * 3.5]) : [0, 0, 0] as Vec3;
-
-  pending = {
-    chunks: pendingChunks,
-    flatShards,
-    parentChunkIdx,
-    crackElapsed: 0,
-    crackDur,
-    cutQuat: [...liveQuat] as Quat,
-    cutAngVel: cutSpinKick,
-    ballistic: isBallistic,
-    shattering: false,
-    bakeId: 0,
-  };
-
-  gpu.setCutPieces(uploads);
-
-  if (!crackleOn && autoShatter) {
-    // Crackle deactivated + Auto ON: kick off Rapier shatter immediately while keeping the clean crack-free chunk visible during the brief bake!
-    bakingCutVisual = pending;
-    triggerShatter();
-  } else {
-    bakingCutVisual = null;
-    sound.cleave(crackDur, crackleOn);
-    updateActionUI();
-  }
-  return true;
+  if (!parts.length) return null;
+  const set = mergeSets(parts.map((p) => p.set));
+  limitHulls(set, V.hulls);
+  yield;
+  renderer.stageShards(set); // (sent now, drawn from the shock on)
+  yield;
+  return { parts, set, impacts };
 }
-
-/**
- * STAGE 2: Explode & scatter all active cracked chunks into Rapier rigid shards + GPU splinters!
- * Moves `pending` into `inFlightBakes` immediately so rapid Fruit Ninja combo slashes never block!
- */
-function triggerShatter() {
-  if (!pending) return;
-  sound.wake();
-
-  const p = pending;
-  pending = null;
-  p.shattering = true;
-
-  const liveQuat: Quat = p.ballistic ? ([...p.cutQuat] as Quat) : ([...blockQuat] as Quat);
-  const pFrac = Math.min(1, p.crackElapsed / Math.max(0.05, p.crackDur));
-  const drift = 0.003 + 0.009 * (1 - Math.pow(1 - pFrac, 2.4));
-
-  const liveNormals = p.chunks.map((ch) => norm3(qRotate(liveQuat, ch.localPushDir)));
-  const chunkBasePos = p.chunks.map((ch, idx) =>
-    ch.ballistic ? ch.worldPos : add3(blockPos, scale3(liveNormals[idx], drift)),
-  );
-  const chunkCentroidsWorld = p.chunks.map((ch, idx) =>
-    add3(chunkBasePos[idx], qRotate(liveQuat, ch.cutPoly.centroid)),
-  );
-
-  const splCount = Math.round(680 / Math.max(1, p.chunks.length));
-  for (let ci = 0; ci < p.chunks.length; ci++) {
-    const ch = p.chunks[ci];
-    const worldOrigins = ch.shards.map((s) => add3(chunkBasePos[ci], qRotate(liveQuat, s.centroid)));
-    const localOrigins = ch.shards.map((s) => s.centroid);
-    burstSplinters(
-      worldOrigins,
-      localOrigins,
-      add3(ch.worldVel, add3(scale3(liveNormals[ci], cfg.explodeForce * 1.15), [0, 0.95, 0])),
-      splCount,
-      cfg.explodeForce * 1.35,
-      0.0022,
-      0.0095,
-    );
-  }
-
-  const rate = slowMode || shiftSlow ? 0.28 : 1.0;
-  sound.shatter(rate);
-
-  const bakeId = nextBakeId++;
-  p.bakeId = bakeId;
-  inFlightBakes.set(bakeId, p);
-
-  const totalParents = p.parentChunkIdx.length;
-  let childCursor = totalParents;
-  const shardInputs: ShardBakeInput[] = [];
-
-  for (let parentSlot = 0; parentSlot < totalParents; parentSlot++) {
-    const s = p.flatShards[parentSlot];
-    const ci = p.parentChunkIdx[parentSlot];
-    const ch = p.chunks[ci];
-    const pushN = liveNormals[ci];
-    const baseP = chunkBasePos[ci];
-    const chunkCW = chunkCentroidsWorld[ci];
-
-    const relWorld = qRotate(liveQuat, s.centroid);
-    const initPos: Vec3 = [baseP[0] + relWorld[0], Math.max(0.03, baseP[1] + relWorld[1]), baseP[2] + relWorld[2]];
-    const fromChunk = sub3(initPos, chunkCW);
-    const radial = len3(fromChunk) > 1e-4 ? norm3(fromChunk) : pushN;
-    const f = cfg.explodeForce * (0.68 + rng() * 0.85);
-    const linVel: Vec3 = [
-      ch.worldVel[0] * 0.72 + pushN[0] * (1.05 * f) + radial[0] * (0.88 * f) + (rng() - 0.5) * 0.95,
-      ch.worldVel[1] * 0.65 + pushN[1] * (0.52 * f) + radial[1] * (0.62 * f) + 0.65 + rng() * 0.9,
-      ch.worldVel[2] * 0.72 + pushN[2] * (1.05 * f) + radial[2] * (0.88 * f) + (rng() - 0.5) * 0.95,
-    ];
-    const angVelShard: Vec3 = [
-      (rng() - 0.5) * 15,
-      (rng() - 0.5) * 15,
-      (rng() - 0.5) * 15,
-    ];
-
-    let children: ChildShardBakeInput[] | undefined;
-    if (s.children && s.children.length >= 2) {
-      children = s.children.map((kid) => ({
-        slotIndex: childCursor++,
-        hullVerts: kid.hullVerts,
-        localOffset: sub3(kid.centroid, s.centroid),
-        volume: kid.volume,
-      }));
-    }
-
-    shardInputs.push({
-      slotIndex: parentSlot,
-      hullVerts: s.hullVerts,
-      initPos,
-      initQuat: liveQuat,
-      linVel,
-      angVel: angVelShard,
-      volume: s.volume,
-      breakSpeed: 1.15 + rng() * 0.85,
-      children,
-    });
-  }
-
-  const req: BakeRequest = {
-    id: bakeId,
-    totalSlots: p.flatShards.length,
-    shards: shardInputs,
-    staticObstacles: floorObstacles.slice(-MAX_FLOOR_OBSTACLES),
-    maxFrames: IS_MOBILE ? 210 : 260,
-    fps: 60,
-  };
-  worker.postMessage(req);
-  updateActionUI();
+/** All of it at once, for a swipe or space. */
+function loosen(): Loose | null {
+  const steps = loosenSteps();
+  let r = steps.next();
+  while (!r.done) r = steps.next();
+  return r.value;
 }
-
-worker.onmessage = (ev: MessageEvent<BakeResponse>) => {
-  const bake = ev.data;
-
-  // Check if this bake belongs to a ground-exploding FallingChunk!
-  const fc = fallingBakes.get(bake.id);
-  if (fc) {
-    fallingBakes.delete(bake.id);
-    if (fc.detonated) return;
-    fc.bakedResp = bake;
-    if (fc.hitGroundWaiting) {
-      detonateFallingChunk(fc);
-    }
-    return;
-  }
-
-  const p = inFlightBakes.get(bake.id);
-  if (!p) return;
-  inFlightBakes.delete(bake.id);
-
-  // Only clear GPU cut slots if no newer cut has already taken them over!
-  if (bakingCutVisual && bakingCutVisual.bakeId === bake.id) {
-    bakingCutVisual = null;
-  }
-  if (!pending && !bakingCutVisual && fallingChunks.length === 0) {
-    gpu.clearAllCutSlots();
-  }
-
-  const totalSlots = p.flatShards.length;
-  if (nextShardId + totalSlots > MAX_SHARDS) {
-    gpu.clearShards();
-    scatters.length = 0;
-    floorObstacles.length = 0;
-    nextShardId = 0;
-  }
-
-  const baseId = nextShardId;
-  nextShardId += totalSlots;
-
-  const meshVerts = triangulateShards(p.flatShards, baseId);
-  gpu.addShardBatch(meshVerts, baseId, totalSlots, MAX_SHARD_BATCHES);
-
-  for (let i = 0; i < totalSlots; i++) {
-    const o = i * 7;
-    const py = bake.frames[o + 1];
-    const active = py > -100;
-    gpu.setShardPose(
-      baseId + i,
-      [bake.frames[o], active ? py : -999, bake.frames[o + 2]],
-      [bake.frames[o + 3], bake.frames[o + 4], bake.frames[o + 5], bake.frames[o + 6]],
-      active,
-    );
-  }
-  gpu.flushShardPoses(nextShardId);
-
-  scatters.push({
-    baseShardId: baseId,
-    numShards: totalSlots,
-    fps: bake.fps,
-    numFrames: bake.numFrames,
-    frames: bake.frames,
-    contacts: bake.contacts,
-    nextContact: 0,
-    elapsed: 0,
-    scrollZ: 0,
-    settled: false,
-    gemId: 0,
-    shards: p.flatShards,
-  });
-
-  updateLivePreview();
-  updateActionUI();
+let job: Generator<void, Loose | null> | null = null; // what the last bullet cut loose, being worked out
+let ready: Loose | null = null; // worked out, and going at the start of the next frame
+/** A few milliseconds of the job, and then the page gets its turn before the next few: by the clock and not by
+ *  the frame, so the glass gives as soon as the work is done, however fast the picture is drawn. What comes
+ *  of it goes at the start of a frame, which then has all of its time for it. */
+const turn = new MessageChannel();
+let pumping = false;
+function pump() {
+  if (pumping || !job) return;
+  pumping = true;
+  turn.port2.postMessage(0);
+}
+turn.port1.onmessage = () => {
+  pumping = false;
+  if (!job) return;
+  const t0 = performance.now();
+  let r = job.next();
+  while (!r.done && performance.now() - t0 < 5) r = job.next();
+  if (r.done) { job = null; ready = r.value; } else pump();
 };
 
-function setTossMode(on: boolean) {
-  tossMode = on && !carvePlan;
-  resetBlock();
-}
-
-function selectCarveMode(id: CarveId) {
-  carveId = id;
-  carvePlan = buildCarvePlan(id);
-  carveStepIdx = 0;
-  tossMode = id === 'free';
-  resetBlock();
-}
-
-function resetBlock() {
-  pending = null;
-  bakingCutVisual = null;
-  inFlightBakes.clear();
-  fallingChunks.length = 0;
-  fallingBakes.clear();
-  gpu.clearAllCutSlots();
-  carveStepIdx = 0;
-  hitStopTimer = 0;
-
-  if (tossMode && !carvePlan) {
-    replayFromStart();
-    updateLivePreview();
-    updateActionUI();
-    return;
+/** The shock. Only what is already broken goes: the pieces the cracks have cut out of the panes are cut smaller
+ *  and blown out the back, as if a ball nobody sees went through every bullet hole at the same instant. The
+ *  glass around them, cracked or not, stays standing. Every bullet sets one off; a swipe or space, another. */
+function shock(r: Loose | null = loosen()): boolean {
+  if (!r) return false; // nothing is broken
+  job = null; ready = null; plan = null;
+  sound.smash(0);
+  const base = renderer.addShards(r.set);
+  renderer.shards = true;
+  dropTapes(r.set, base);
+  for (const part of r.parts) {
+    // the copy, with its pieces cut, is the pane from here on
+    part.L.pane = part.pane;
+    if (part.cut && part.cracks) {
+      const L = part.L, c = part.cut;
+      mctx.putImageData(new ImageData(c.cell as Uint8ClampedArray<ArrayBuffer>, mw, mh), CX(L), CY(L), c.x, c.y, c.w, c.h);
+      L.maskData = c.cell;
+      renderer.setMaskPart(CX(L) + c.x, CY(L) + c.y, c.w, c.h, c.part);
+      renderer.setCracks(L.i, part.cracks);
+    }
+    part.L.standing = part.set.kept;
+    renderer.setStanding(part.L.i, part.set.kept);
   }
-
-  hideBanner();
-  flyingCrystals.length = 0;
-  blockParts = [carvePlan ? makeInitialBlock(BLOCK_SIZE) : makeCrystalPoly(CRYSTAL_SIZE, crystalVariant++)];
-  blockPos = [...PEDESTAL_CENTER] as Vec3;
-  blockVel = [0, 0, 0];
-  blockAngVel = [0, 0, 0];
-  uploadMainBlocks();
-
-  const isLetter = CARVE_PRESETS.find((p) => p.id === carveId)?.group === 'letter';
-  baseQuat = qNorm(
-    qMul(
-      qFromAxisAngle([1, 0, 0], isLetter ? 0.12 : INIT_PITCH),
-      qFromAxisAngle([0, 1, 0], isLetter ? -0.22 : INIT_YAW),
-    ),
-  );
-  mouseQuat = qIdentity();
-  targetMouseQuat = qIdentity();
-  blockQuat = [...baseQuat] as Quat;
-  updateLivePreview();
-  updateActionUI();
+  // with glass still standing it can all be done again at once: more bullets, another shock
+  state = layers.some((l) => l.standing) ? 'intact' : 'fallen';
+  setReplay(false);
+  const ball = V.ballSize / 100;
+  const balls = r.impacts.map(([x, y, z]) => ({ p: [x, y, z + ball + 0.012], v: [(Math.random() - 0.5) * 3, (Math.random() - 0.5) * 3, -V.kick], w: [0, 0, 0], r: ball }));
+  falls.push({ sim: simulate(r.set, { impacts: r.impacts, balls, standing: true }), set: r.set, base, at: now, started: false, over: false, playhead: 0, lastHit: 0, lastSplit: 0, speed: V.pace, near: r.impacts });
+  trimFrames();
+  setHint();
+  return true;
 }
 
-function sweepFloor() {
-  gpu.clearShards();
-  scatters.length = 0;
-  floorObstacles.length = 0;
-  nextShardId = 0;
+/** A pane's part of the mask as it will be when the pieces have left: they are cut out of it (blue). Drawn
+ *  aside and not on the mask, which is the glass as it stands until the shock. */
+const aside = document.createElement('canvas');
+const actx = aside.getContext('2d', { willReadFrequently: true })!;
+function cutCell(L: Layer, set: ShardSet, patch?: Hit['patch']): Cut {
+  if (aside.width !== mw || aside.height !== mh) { aside.width = mw; aside.height = mh; }
+  actx.globalCompositeOperation = 'copy';
+  actx.drawImage(mask, CX(L), CY(L), mw, mh, 0, 0, mw, mh);
+  if (patch) actx.putImageData(new ImageData(patch.data as Uint8ClampedArray<ArrayBuffer>, patch.w, patch.h), patch.x, patch.y); // (a plan's hole is not on the mask yet)
+  actx.globalCompositeOperation = 'lighter';
+  actx.fillStyle = 'rgb(0,0,255)';
+  let x0 = mw, y0 = mh, x1 = 0, y1 = 0; // no more of it changes than this
+  for (const loop of set.cut) {
+    actx.beginPath();
+    for (let i = 0; i < loop.length; i += 2) {
+      const x = LX(L, loop[i]), y = LY(L, loop[i + 1]);
+      if (i) actx.lineTo(x, y); else actx.moveTo(x, y);
+      x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+    }
+    actx.closePath(); actx.fill();
+  }
+  x0 = Math.max(0, Math.floor(x0) - 2); y0 = Math.max(0, Math.floor(y0) - 2);
+  const w = Math.max(1, Math.min(mw, Math.ceil(x1) + 2) - x0), h = Math.max(1, Math.min(mh, Math.ceil(y1) + 2) - y0);
+  return { cell: actx.getImageData(0, 0, mw, mh).data, x: x0, y: y0, w, h, part: actx.getImageData(x0, y0, w, h).data };
+}
+/** Which cracks go with the pieces. A crack stays only if there is standing glass on one side of it at least.
+ *  Asked of the mask itself, a millimetre and a half to each side: that also takes the cracks that ended
+ *  inside a piece that left. */
+function lostCracks(L: Layer, p: Pane, img: Uint8ClampedArray) {
+  const left = (x: number, y: number) => {
+    const px = Math.floor(LX(L, x)), py = Math.floor(LY(L, y));
+    if (px < 0 || py < 0 || px >= mw || py >= mh) return true;
+    const i = (py * mw + px) * 4;
+    return img[i] > 127 || img[i + 2] > 127;
+  };
+  return (a: number, b: number) => {
+    const ax = p.nx[a], ay = p.ny[a], bx = p.nx[b], by = p.ny[b];
+    const l = Math.hypot(bx - ax, by - ay) || 1;
+    const ox = (-(by - ay) / l) * 0.0015, oy = ((bx - ax) / l) * 0.0015;
+    for (const k of [0.5, 0.2, 0.8]) {
+      const mx = ax + (bx - ax) * k, my = ay + (by - ay) * k;
+      if (!left(mx + ox, my + oy) || !left(mx - ox, my - oy)) return false;
+    }
+    return true;
+  };
 }
 
-/** Clean up all floor shards/splinters and restart fresh from Level 1! */
-function replayFromStart() {
-  setPaused(false);
-  sweepFloor();
-  startLevel(1, true);
-}
+worker.onmessage = (e: MessageEvent<FramesMessage>) => {
+  const m = e.data;
+  const sim = sims.get(m.run);
+  if (m.type !== 'frames' || !sim) return;
+  sim.frames.push(m.data);
+  for (let i = 0; i < m.contacts.length; i++) sim.contacts.push(m.contacts[i]);
+  for (let i = 0; i < m.splits.length; i += SPLIT) {
+    for (const k of sim.parts.get(m.splits[i + 1]) ?? []) sim.freeAt[k] = m.splits[i];
+    for (let k = 0; k < SPLIT; k++) sim.splits.push(m.splits[i + k]);
+  }
+  sim.total = m.total; sim.left = m.left;
+  if (m.done) sim.done = true;
+};
 
-function setPaused(on: boolean) {
-  paused = on;
-  sound.setMusicDucked(paused || gamePhase === 'lost');
-  pauseBtn.classList.toggle('paused', paused);
-  pauseBtn.setAttribute('aria-pressed', String(paused));
-  pauseBtn.title = paused ? 'Resume (P)' : 'Pause (P)';
-  if (paused) {
-    swiping = false;
-    activePointerId = -1;
+function startFall(f: Fall) {
+  f.started = true;
+  recoil = 1.6;
+  flash = 0.35;
+  // dust comes off every crack as the glass lets go
+  const much = V.dust * Math.min(1, f.set.count / 400);
+  for (let i = 0; i < 90 * much; i++) {
+    // powder off the cracks, most of it where the blow was
+    const b = f.set.bodies[(Math.random() * f.set.count) | 0];
+    let d = Infinity;
+    for (const [ix, iy] of f.near) d = Math.min(d, Math.hypot(b.c[0] - ix, b.c[1] - iy));
+    const push = Math.exp(-d / 0.25);
+    haze(b.c[0], b.c[1], b.c[2], gauss() * 0.35, gauss() * 0.3 + 0.1, -0.4 - Math.random() * (1 + 6 * push), 4 + Math.random() * 5, 0.03 + Math.random() * 0.05, d / 7 + Math.random() * 0.12);
+  }
+  for (let i = 0; i < 4600 * much; i++) {
+    const b = f.set.bodies[(Math.random() * f.set.count) | 0];
+    let d = Infinity;
+    for (const [ix, iy] of f.near) d = Math.min(d, Math.hypot(b.c[0] - ix, b.c[1] - iy));
+    dust(b.c[0] + gauss() * 0.02, b.c[1] + gauss() * 0.02, b.c[2], gauss() * 0.5, gauss() * 0.5, gauss() * 0.8 - 1.2 * Math.exp(-d / 0.25) * 4, 1 + Math.random() * 2.5, d / 7 + Math.random() * 0.1);
   }
 }
 
-// =========================================================================
-// Fruit Ninja Swipe-to-Slice Interaction!
-// =========================================================================
-function updateTargetFromPointer(clientX: number, clientY: number) {
-  const nx = (clientX / Math.max(1, window.innerWidth)) * 2 - 1;
-  const ny = (clientY / Math.max(1, window.innerHeight)) * 2 - 1;
-  // Gentle sculptural inspection parallax when hovering (locks steady while slashing!)
-  const yaw = nx * 0.48;
-  const pitch = ny * 0.30;
-  targetMouseQuat = qNorm(
-    qMul(
-      qFromAxisAngle([1, 0, 0], pitch),
-      qFromAxisAngle([0, 1, 0], yaw),
-    ),
-  );
+/** A fall that rests needs its frames no more, but for the latest one: that is the one a replay plays. */
+function trimFrames() {
+  for (let i = 0; i < falls.length - 1; i++) if (falls[i].over) falls[i].sim.frames = [];
 }
 
+// ---------------------------------------------------------------- replay
+// On demand: the latest fall again, slowly, seen from the side, with its contacts over time as a chart and
+// the playhead on it to drag.
+const SPEEDS = [0.05, 0.1, 0.2, 0.5, 1];
+const replay = { on: false, t: 0, playing: true, speed: 0.2, scrub: false, next: 0, side: 0, bins: 0, drawn: -1 };
+const rpBox = document.querySelector<HTMLElement>('#replay')!;
+const rpTrack = document.querySelector<HTMLElement>('#rp-track')!;
+const rpChart = document.querySelector<HTMLCanvasElement>('#rp-chart')!;
+const rpHead = document.querySelector<HTMLElement>('#rp-head')!;
+const rpPlay = document.querySelector<HTMLButtonElement>('#rp-play')!;
+const rpSpeed = document.querySelector<HTMLButtonElement>('#rp-speed')!;
+const rpTime = document.querySelector<HTMLElement>('#rp-time')!;
+const filmBtn = document.querySelector<HTMLButtonElement>('#film')!;
+
+/** The fall a replay shows: the latest one that has started and still has its frames. */
+function replayFall(): Fall | null {
+  for (let i = falls.length - 1; i >= 0; i--) if (falls[i].started && falls[i].sim.frames.length > 1) return falls[i];
+  return null;
+}
+function setReplay(on: boolean) {
+  const f = replayFall(), was = replay.on;
+  if (on && !f) return;
+  replay.on = on;
+  filmBtn.classList.toggle('on', on);
+  rpBox.hidden = !on;
+  if (on) { replay.t = 0; replay.next = 0; replay.playing = true; replay.drawn = -1; rpPlay.classList.remove('paused'); }
+  else if (f && was) {
+    // back to where it was: at rest if it had come to rest, else on with the fall from here. (Only out of a
+    // replay: a fall in the air that was never replayed is left alone)
+    const frames = f.sim.frames, last = frames.length - 1;
+    if (f.over) { renderer.setPose(frames[last], frames[last], 0, f.base, f.set.count, f.sim.freeAt, last); }
+    else { f.playhead = replay.t; f.lastHit = contactAt(f, replay.t * 60); f.lastSplit = 0; while (f.lastSplit < f.sim.splits.length && f.sim.splits[f.lastSplit] < replay.t * 60) f.lastSplit += SPLIT; }
+  }
+  setHint();
+}
+/** Index of the first contact at or after a frame. */
+function contactAt(f: Fall, frame: number) {
+  const c = f.sim.contacts;
+  let i = 0;
+  while (i < c.length && c[i] < frame) i += CONTACT;
+  return i;
+}
+/** The contacts of a fall as bars over time: how much glass met something, how hard. Floor light, glass on glass lighter. */
+function drawChart(f: Fall) {
+  const frames = f.sim.frames.length, c = f.sim.contacts;
+  const dpr = Math.min(window.devicePixelRatio, 2);
+  const cw = Math.max(1, Math.round(rpTrack.clientWidth * dpr)), ch = Math.max(1, Math.round(rpTrack.clientHeight * dpr));
+  if (rpChart.width !== cw || rpChart.height !== ch) { rpChart.width = cw; rpChart.height = ch; }
+  const g = rpChart.getContext('2d')!;
+  g.clearRect(0, 0, cw, ch);
+  const bw = Math.max(2, Math.round(3 * dpr)), n = Math.floor(cw / bw);
+  const floor = new Float32Array(n), glass = new Float32Array(n);
+  let max = 1e-6;
+  for (let i = 0; i < c.length; i += CONTACT) {
+    const b = Math.min(n - 1, Math.floor((c[i] / Math.max(1, frames)) * n));
+    const v = c[i + 5] * Math.sqrt(c[i + 4]);
+    if (c[i + 6] === 1) glass[b] += v; else floor[b] += v;
+  }
+  for (let b = 0; b < n; b++) max = Math.max(max, floor[b] + glass[b]);
+  g.fillStyle = 'rgba(244,244,242,0.14)';
+  g.fillRect(0, ch - Math.max(1, dpr), cw, Math.max(1, dpr));
+  for (let b = 0; b < n; b++) {
+    // (a root: one loud frame must not flatten the rest of the chart)
+    const hf = Math.sqrt(floor[b] / max) * (ch - 2), hg = Math.sqrt((floor[b] + glass[b]) / max) * (ch - 2) - hf;
+    g.fillStyle = 'rgba(244,244,242,0.85)';
+    g.fillRect(b * bw, ch - hf, bw - Math.max(1, dpr * 0.75), hf);
+    g.fillStyle = 'rgba(244,244,242,0.4)';
+    g.fillRect(b * bw, ch - hf - hg, bw - Math.max(1, dpr * 0.75), hg);
+  }
+  replay.drawn = c.length + frames * 1e-6;
+}
+/** The replay drives its fall: time runs at the chosen speed, or goes where the playhead is dragged. */
+function stepReplay(f: Fall, dt: number) {
+  const frames = f.sim.frames, contacts = f.sim.contacts;
+  const last = frames.length - 1, dur = last / 60;
+  const before = replay.t;
+  if (replay.playing && !replay.scrub) { replay.t += dt * replay.speed; if (replay.t > dur) { replay.t = 0; replay.next = 0; } }
+  replay.t = Math.max(0, Math.min(dur, replay.t));
+  const fr = replay.t * 60, i = Math.min(last, Math.floor(fr));
+  const fa = frames[i], fb = frames[Math.min(last, i + 1)], k = fr - i;
+  renderer.setPose(fa, fb, k, f.base, f.set.count, f.sim.freeAt, fr);
+  // its sounds, as time passes them forwards; a jump is silent
+  if (replay.t < before || replay.t - before > 0.2) replay.next = contactAt(f, fr);
+  let played = 0;
+  for (; replay.next < contacts.length && contacts[replay.next] <= i; replay.next += CONTACT) {
+    if (played++ >= 12) continue;
+    const c = replay.next;
+    sound.clink(contacts[c + 4], contacts[c + 5], contacts[c + 6], contacts[c + 1] / (W * 0.6), Math.max(0.25, replay.speed));
+  }
+  if (replay.drawn !== contacts.length + frames.length * 1e-6) drawChart(f);
+  rpHead.style.left = `${(replay.t / Math.max(1e-6, dur)) * 100}%`;
+  rpTime.textContent = `${replay.t.toFixed(2)} s`;
+}
+const scrubTo = (e: PointerEvent) => {
+  const f = replayFall();
+  if (!f) return;
+  const r = rpTrack.getBoundingClientRect();
+  replay.t = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * ((f.sim.frames.length - 1) / 60);
+};
+rpTrack.addEventListener('pointerdown', (e) => { sound.wake(); replay.scrub = true; rpTrack.setPointerCapture(e.pointerId); scrubTo(e); });
+rpTrack.addEventListener('pointermove', (e) => { if (replay.scrub) scrubTo(e); });
+rpTrack.addEventListener('pointerup', () => { replay.scrub = false; });
+rpTrack.addEventListener('pointercancel', () => { replay.scrub = false; });
+rpPlay.addEventListener('click', () => { replay.playing = !replay.playing; rpPlay.classList.toggle('paused', !replay.playing); });
+rpSpeed.addEventListener('click', () => {
+  replay.speed = SPEEDS[(SPEEDS.indexOf(replay.speed) + 1) % SPEEDS.length];
+  rpSpeed.textContent = `${replay.speed}×`;
+});
+filmBtn.addEventListener('click', () => { sound.wake(); setReplay(!replay.on); });
+
+/** Every fall that is under way, one step on. */
+function stepFalls(dt: number) {
+  const shown = replay.on ? replayFall() : null;
+  if (replay.on && !shown) setReplay(false);
+  for (const f of falls) {
+    if (f === shown) { stepReplay(f, dt); continue; }
+    if (f.over) continue;
+    const { frames, contacts } = f.sim;
+    if (!f.started) { if (now >= f.at && frames.length > 0) startFall(f); else continue; }
+    f.speed += ((slow ? V.slow : V.pace) - f.speed) * Math.min(1, dt * 10);
+    f.playhead += dt * f.speed;
+    if (held >= 0 && f === falls[falls.length - 1]) f.playhead = held;
+    const last = frames.length - 1;
+    let fr = f.playhead * 60;
+    if (fr > last) { fr = last; f.playhead = last / 60; }
+    const i = Math.floor(fr);
+    const fa = frames[i], fb = frames[Math.min(last, i + 1)], k = fr - i;
+    renderer.setPose(fa, fb, k, f.base, f.set.count, f.sim.freeAt, fr);
+    // where a shard breaks again: a spray of grains off it, and now and then a little powder
+    const sp = f.sim.splits;
+    for (let burst = 0; f.lastSplit < sp.length && sp[f.lastSplit] <= i; f.lastSplit += SPLIT) {
+      if (burst++ >= 8) continue;
+      const x = sp[f.lastSplit + 2], y = sp[f.lastSplit + 3], z = sp[f.lastSplit + 4];
+      for (let j = 0; j < 9 * V.dust; j++) dust(x + gauss() * 0.012, y + 0.004, z + gauss() * 0.012, gauss() * 0.9, 0.3 + Math.random() * 1.7, gauss() * 0.9, 0.5 + Math.random() * 1.6);
+      if (Math.random() < 0.4) haze(x, y + 0.02, z, gauss() * 0.2, 0.1 + Math.random() * 0.3, gauss() * 0.2, 2 + Math.random() * 2.5, 0.02 + Math.random() * 0.03);
+    }
+    // the contacts the simulation noted, as the playhead passes them: each is a sound of its own size, strength and place
+    let played = 0;
+    for (; f.lastHit < contacts.length && contacts[f.lastHit] <= i; f.lastHit += CONTACT) {
+      if (played++ >= 12) continue; // (a jump of the playhead: do not play a second's worth at once)
+      const c = f.lastHit;
+      sound.clink(contacts[c + 4], contacts[c + 5], contacts[c + 6], contacts[c + 1] / (W * 0.6), Math.max(0.25, f.speed / V.pace));
+    }
+    if (f.sim.done && i >= last && held < 0) { f.over = true; sims.delete(f.sim.run); trimFrames(); setHint(); }
+  }
+}
+
+// ---------------------------------------------------------------- camera
+let w = 0, h = 0;
+let zoom = 1, zoomTo = 1;
+const focus = [0, 0.4, 0];
+const cam: { eye: number[]; view: Float32Array; proj: Float32Array } = { eye: [0, 0.5, 2], view: new Float32Array(16), proj: new Float32Array(16) };
+
+function updateCamera(t: number, dt: number) {
+  const aspect = w / h;
+  const tan = Math.tan(FOV / 2);
+  const home = [0, lens.at, 0];
+  const k = 1 - 1 / zoom;
+  // (it turns about a point among the panes: with panes far behind each other the near ones then go one way
+  // and the far ones the other)
+  const target = [home[0] + (focus[0] - home[0]) * k, home[1] + (focus[1] - home[1]) * k, lens.pivot * (1 - k)];
+  const d = (DIST - target[2]) / zoom;
+  // the pointer never moves the camera: only the wheel, and a slow sway of its own if it is given one
+  // (`Camera sway`, none as it comes: it stands still, and a shot worked out ahead stays where the mouse points)
+  const yaw = Math.sin(t * 0.21) * 0.035 * V.sway * lens.sway;
+  const pitch = lens.pitch + Math.sin(t * 0.17 + 1) * 0.012 * V.sway + recoil * recoil * 0.012;
+  cam.eye = [target[0] + Math.sin(yaw) * Math.cos(pitch) * d, Math.max(0.04, target[1] + Math.sin(pitch) * d), target[2] + Math.cos(yaw) * Math.cos(pitch) * d];
+  // the replay is watched from the side: the panes edge on, and the room behind them where the glass goes
+  replay.side += ((replay.on ? 1 : 0) - replay.side) * Math.min(1, dt * 5);
+  if (replay.side > 0.001) {
+    const e = replay.side * replay.side * (3 - 2 * replay.side);
+    const back = layers.length ? layers[layers.length - 1].z : 0;
+    const st = [0, Y0 + H * 0.42, back - 0.55];
+    // far enough to see the glass land, but inside the room: on a tall screen the view is cropped instead
+    const sd = Math.min(4.2, Math.max((H * 1.5) / (2 * tan), 2.9 / (2 * tan * aspect)));
+    const se = [sd, Y0 + H * 0.5, st[2] + 0.25];
+    for (let c = 0; c < 3; c++) { cam.eye[c] += (se[c] - cam.eye[c]) * e; target[c] += (st[c] - target[c]) * e; }
+  }
+  cam.view = lookAt(cam.eye, target, [recoil * 0.004, 1, 0]);
+  cam.proj = perspective(FOV, aspect, 0.03, 40);
+}
+
+/** Where the ray through a point of the page meets a pane standing at z, in pane space. */
+function pick(px: number, py: number, z = 0): [number, number] {
+  const v = cam.view;
+  const tan = Math.tan(FOV / 2);
+  const nx = ((px / w) * 2 - 1) * tan * (w / h), ny = (1 - (py / h) * 2) * tan;
+  const dx = v[0] * nx + v[1] * ny - v[2], dy = v[4] * nx + v[5] * ny - v[6], dz = v[8] * nx + v[9] * ny - v[10];
+  const t = (z - cam.eye[2]) / dz;
+  return [cam.eye[0] + dx * t + W / 2, cam.eye[1] + dy * t - Y0];
+}
+
+/** A point of the front pane, in pane space, to where it is on the page. */
+function toPage(x: number, y: number): [number, number] {
+  const m = cam.view, p = cam.proj;
+  const wx = x - W / 2, wy = y + Y0;
+  const vx = m[0] * wx + m[4] * wy + m[12], vy = m[1] * wx + m[5] * wy + m[13], vz = m[2] * wx + m[6] * wy + m[14];
+  return [((p[0] * vx) / -vz * 0.5 + 0.5) * w, (0.5 - (p[5] * vy) / -vz * 0.5) * h];
+}
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio, matchMedia('(pointer: coarse)').matches ? 1.5 : 2);
+  w = window.innerWidth; h = window.innerHeight;
+  canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+  renderer.resize(canvas.width, canvas.height);
+}
+
+// ---------------------------------------------------------------- input
+function reset() {
+  if (resetAt >= 0) return;
+  fadeTo = 0; resetAt = now + 0.28;
+}
+
+// which glass, which light: said in a line at the top for a moment
+const modeTag = document.querySelector<HTMLElement>('#mode')!;
+let modeTimer = 0;
+
+let taping = false; // the next press on the glass lays tape
+const tapeBtn = document.querySelector<HTMLButtonElement>('#tape')!;
+function setTaping(on: boolean) { taping = on && state === 'intact'; tapeBtn.classList.toggle('on', taping); canvas.style.cursor = taping ? 'cell' : ''; setHint(); }
+tapeBtn.addEventListener('click', () => { sound.wake(); setTaping(!taping); });
+const toolBtn = document.querySelector<HTMLButtonElement>('#tool')!;
+toolBtn.addEventListener('click', () => { sound.wake(); setTool(TOOLS[(TOOLS.indexOf(tool) + 1) % TOOLS.length]); });
+
+// A press that stays put is a bullet, one that travels is another shock. While glass is falling, a press that is
+// held, without moving, slows it down instead.
+let down: { x: number; y: number; id: number; far: number; held: boolean; timer: number } | null = null;
 canvas.addEventListener('pointerdown', (e) => {
-  if (e.button !== 0 && e.pointerType === 'mouse') return;
-  if (gamePhase === 'ready' && !bannerEl.hidden) {
-    sound.wake();
-    startLevel(currentLevel, false);
-    return;
-  }
-  if (gamePhase === 'lost' && !bannerEl.hidden) {
-    sound.wake();
-    replayFromStart();
-    return;
-  }
-  if (paused) return;
   sound.wake();
-  activePointerId = e.pointerId;
+  if (replay.on) return;
+  if (state === 'fallen' && !active()) { reset(); return; }
   canvas.setPointerCapture(e.pointerId);
-
-  swiping = true;
-  swipeStartX = e.clientX;
-  swipeStartY = e.clientY;
-  swipeCurX = e.clientX;
-  swipeCurY = e.clientY;
-  swipePrevDirX = 0;
-  swipePrevDirY = 0;
-  lastSwooshDirX = 0;
-  lastPointerMoveAt = performance.now();
-  swooshAccumDist = 0;
-  strokeDirX = 0;
-  strokeDirY = 0;
-  strokeMultiCount = 0;
-  strokeHitIds.clear();
-  strokeLastHitAt = -99999;
-  swipeInGlassDist = 0;
-  swipeDidSlice = false;
-  const inGlass = rayHitsBlock(e.clientX, e.clientY);
-  swipeEnteredGlass = inGlass;
-  trailPts.push({ x: e.clientX, y: e.clientY, t: performance.now(), inGlass });
+  const d: NonNullable<typeof down> = { x: e.clientX, y: e.clientY, id: e.pointerId, far: 0, held: false, timer: 0 };
+  down = d;
+  if (state === 'fallen') { d.held = true; slow = true; }
+  else if (active()) d.timer = window.setTimeout(() => { if (down === d && d.far < 14 && active()) { d.held = true; slow = true; } }, 240);
 });
-
 canvas.addEventListener('pointermove', (e) => {
-  if (!swiping || e.pointerId !== activePointerId) {
-    if (e.pointerType === 'mouse') {
-      updateTargetFromPointer(e.clientX, e.clientY);
-    }
+  if (down && down.id === e.pointerId) down.far = Math.max(down.far, Math.hypot(e.clientX - down.x, e.clientY - down.y));
+});
+// where the mouse is, and since when it has been there (`aim`)
+canvas.addEventListener('pointermove', (e) => {
+  if (e.pointerType !== 'mouse') return;
+  rest.on = true;
+  if (Math.hypot(e.clientX - rest.x, e.clientY - rest.y) <= 3) return;
+  rest.x = e.clientX; rest.y = e.clientY; rest.since = performance.now(); rest.stale = 0;
+  if (!down) voidPlan();
+});
+canvas.addEventListener('pointerleave', () => { rest.on = false; if (!down) voidPlan(); });
+const release = (e: PointerEvent) => {
+  if (!down || down.id !== e.pointerId) return;
+  const d = down;
+  down = null;
+  clearTimeout(d.timer);
+  slow = false;
+  if (e.type !== 'pointerup' || state !== 'intact') return;
+  const far = Math.max(d.far, Math.hypot(e.clientX - d.x, e.clientY - d.y));
+  if (taping) {
+    // a drag is a strip along it; a tap, one straight across at that height
+    const [ax, ay] = pick(d.x, d.y);
+    const [bx, by] = far < 14 ? [ax + 1, ay] : pick(e.clientX, e.clientY);
+    layTape(ax, ay, bx, by);
+    setTaping(false);
     return;
   }
-
-  const now = performance.now();
-  const moveDtSec = Math.max(0.004, (now - lastPointerMoveAt) * 0.001);
-  lastPointerMoveAt = now;
-  const prevX = swipeCurX;
-  const prevY = swipeCurY;
-  const dx = e.clientX - prevX;
-  const dy = e.clientY - prevY;
-  const stepDist = Math.hypot(dx, dy);
-  const speedPxPerSec = stepDist / moveDtSec;
-  swooshAccumDist += stepDist;
-  swipeCurX = e.clientX;
-  swipeCurY = e.clientY;
-
-  // Detect sharp direction change -> re-anchor slash & reset same-direction multi-hit xN combo!
-  if (stepDist > 2.5) {
-    const ux = dx / stepDist;
-    const uy = dy / stepDist;
-    if (strokeDirX !== 0 || strokeDirY !== 0) {
-      const sameDirDot = ux * strokeDirX + uy * strokeDirY;
-      if (sameDirDot < 0.42) {
-        flushStrokeCombo(now);
-        strokeDirX = ux;
-        strokeDirY = uy;
-      } else {
-        // Smoothly track curved swipe tangent while still moving in the same general direction
-        const mx = strokeDirX * 0.72 + ux * 0.28;
-        const my = strokeDirY * 0.72 + uy * 0.28;
-        const ml = Math.hypot(mx, my) || 1;
-        strokeDirX = mx / ml;
-        strokeDirY = my / ml;
-      }
-    } else {
-      strokeDirX = ux;
-      strokeDirY = uy;
-    }
-
-    if (!swipeEnteredGlass && (swipePrevDirX !== 0 || swipePrevDirY !== 0)) {
-      const turnDot = ux * swipePrevDirX + uy * swipePrevDirY;
-      if (turnDot < 0.32) {
-        swipeStartX = prevX;
-        swipeStartY = prevY;
-      }
-    }
-    swipePrevDirX = ux;
-    swipePrevDirY = uy;
-
-    // Immediate, frame-rate-independent directional LTR / RTL katana swoosh on the first brisk swipe frame!
-    const reversedX = lastSwooshDirX !== 0 && ux * lastSwooshDirX < -0.25;
-    if (reversedX) swooshAccumDist = Math.max(swooshAccumDist, 10);
-    const minCooldown = reversedX ? 85 : 145;
-    if (swooshAccumDist >= 10 && speedPxPerSec >= 300 && now - lastSwooshAt >= minCooldown) {
-      sound.wake();
-      const curPan = (swipeCurX / Math.max(1, window.innerWidth)) * 2 - 1;
-      const dirSign = Math.abs(ux) > 0.12 ? Math.sign(ux) : 0;
-      const panFrom = curPan - dirSign * 0.46;
-      const panTo = curPan + dirSign * 0.56;
-      const intensity = Math.min(1, (speedPxPerSec - 280) / 1600);
-      sound.swoosh(panFrom, panTo, intensity);
-      lastSwooshAt = now;
-      lastSwooshDirX = ux;
-      swooshAccumDist = 0;
-    }
-  }
-
-  // Multi-crystal Game Mode: sweep the blade across ALL flying crystals in one directional stroke!
-  if (tossMode && !carvePlan) {
-    if (gamePhase !== 'playing') {
-      if (stepDist > 2) trailPts.push({ x: e.clientX, y: e.clientY, t: now, inGlass: false });
-      return;
-    }
-    const samples = Math.max(1, Math.min(7, Math.ceil(stepDist / 12)));
-    let anyEndHit = false;
-    const snapshot = [...flyingCrystals];
-    for (const fc of snapshot) {
-      if (gamePhase !== 'playing') break;
-      if (!flyingCrystals.includes(fc)) continue;
-      if (now - fc.lastSlicedAt < 170) continue;
-
-      let hitSeg = false;
-      let endHit = false;
-      for (let s = 1; s <= samples; s++) {
-        const f = s / samples;
-        const sx = prevX + dx * f;
-        const sy = prevY + dy * f;
-        const h = rayHitsPolyAt(sx, sy, fc.poly, fc.pos, fc.quat);
-        if (h) hitSeg = true;
-        if (s === samples) endHit = h;
-      }
-      if (endHit) anyEndHit = true;
-
-      if (hitSeg) {
-        // Poisoned Black Diamond triggers IMMEDIATELY on first blade contact!
-        if (fc.poisoned) {
-          sliceFlyingCrystal(fc, prevX, prevY, swipeCurX, swipeCurY, now);
-          break;
-        }
-        if (!fc.swipeEntered) {
-          fc.swipeEntered = true;
-          fc.enterX = prevX;
-          fc.enterY = prevY;
-          fc.swipeDist = 0;
-        }
-        fc.swipeDist += stepDist;
-      }
-
-      if (fc.swipeEntered) {
-        const chord = Math.hypot(swipeCurX - fc.enterX, swipeCurY - fc.enterY);
-        if ((!endHit && chord >= 22) || (fc.swipeDist >= 34 && chord >= 28)) {
-          sliceFlyingCrystal(fc, fc.enterX, fc.enterY, swipeCurX, swipeCurY, now);
-          fc.swipeEntered = false;
-          fc.swipeDist = 0;
-        }
-      }
-    }
-
-    if (stepDist > 2) {
-      trailPts.push({ x: e.clientX, y: e.clientY, t: now, inGlass: anyEndHit });
-    }
-    return;
-  }
-
-  // Swept 5-sample hit test along (prev -> cur) for Pedestal / Guided Carve mode!
-  let segHitGlass = false;
-  let endInGlass = false;
-  const samples = Math.max(1, Math.min(6, Math.ceil(stepDist / 14)));
-  for (let s = 1; s <= samples; s++) {
-    const f = s / samples;
-    const sx = prevX + dx * f;
-    const sy = prevY + dy * f;
-    const hit = rayHitsBlock(sx, sy);
-    if (hit) segHitGlass = true;
-    if (s === samples) endInGlass = hit;
-  }
-
-  if (segHitGlass) {
-    if (!swipeEnteredGlass) {
-      // Anchor start just before entering the glass if the user was waving around waiting
-      const curChord = Math.hypot(prevX - swipeStartX, prevY - swipeStartY);
-      if (curChord > 180) {
-        swipeStartX = prevX - swipePrevDirX * 60;
-        swipeStartY = prevY - swipePrevDirY * 60;
-      }
-    }
-    swipeEnteredGlass = true;
-    swipeInGlassDist += stepDist;
-  }
-
-  if (stepDist > 2) {
-    trailPts.push({ x: e.clientX, y: e.clientY, t: now, inGlass: endInGlass });
-  }
-
-  // True Fruit Ninja feel: cleave the instant your blade passes cleanly through the glass (or cuts deep into a flying cube)!
-  // Once a slice triggers in a continuous hold, wait until the blade exits the glass before arming the return Z-slash.
-  if (swipeDidSlice && !endInGlass) {
-    swipeStartX = swipeCurX;
-    swipeStartY = swipeCurY;
-    swipeEnteredGlass = false;
-    swipeInGlassDist = 0;
-    swipeDidSlice = false;
-  }
-
-  const chord = Math.hypot(swipeCurX - swipeStartX, swipeCurY - swipeStartY);
-  const exitedGlass = swipeEnteredGlass && !endInGlass && chord >= 30;
-  const deepMidAirSlash = tossMode && swipeEnteredGlass && swipeInGlassDist >= 42 && chord >= 42;
-
-  if (!swipeDidSlice && (exitedGlass || deepMidAirSlash)) {
-    let didCut = false;
-    if (carvePlan) {
-      didCut = executeSlice(null);
-    } else {
-      const wp = swipeToWorldPlane(swipeStartX, swipeStartY, swipeCurX, swipeCurY);
-      if (wp) didCut = executeSlice(wp);
-    }
-    if (didCut) {
-      swipeStartX = swipeCurX;
-      swipeStartY = swipeCurY;
-      swipeEnteredGlass = false;
-      swipeInGlassDist = 0;
-      swipeDidSlice = true;
-    }
-  }
+  if (d.held && far < 40) return; // it was a hold. (A slow start to a swipe is still a swipe.)
+  if (far < 14) shoot(d.x, d.y);
+  else if (far > 40) shock();
+};
+canvas.addEventListener('pointerup', release);
+canvas.addEventListener('pointercancel', release);
+window.addEventListener('pointermove', (e) => {
+  // (the pointer only says where a zoom will go)
+  if (e.pointerType !== 'mouse' || down) return;
+  if (zoom < 1.02) { const [x, y] = pick(e.clientX, e.clientY); focus[0] = x - W / 2; focus[1] = y + Y0; }
 });
-
-function endSwipe(e: PointerEvent) {
-  if (e.pointerId !== activePointerId) return;
-  const now = performance.now();
-
-  if (tossMode && !carvePlan) {
-    if (gamePhase === 'playing') {
-      for (const fc of [...flyingCrystals]) {
-        if (fc.swipeEntered) {
-          const chord = Math.hypot(swipeCurX - fc.enterX, swipeCurY - fc.enterY);
-          if (chord >= 16) {
-            sliceFlyingCrystal(fc, fc.enterX, fc.enterY, swipeCurX, swipeCurY, now);
-          }
-          fc.swipeEntered = false;
-          fc.swipeDist = 0;
-        }
-      }
-    }
-    flushStrokeCombo(now);
-    swiping = false;
-    activePointerId = -1;
-    swipeEnteredGlass = false;
-    swipeInGlassDist = 0;
-    swipeDidSlice = false;
-    return;
-  }
-
-  const chord = Math.hypot(swipeCurX - swipeStartX, swipeCurY - swipeStartY);
-
-  if (!swipeDidSlice) {
-    if (chord >= 22) {
-      // Shorter slash that ended inside or near the glass -> cleave cleanly on release!
-      if (carvePlan) {
-        executeSlice(null);
-      } else {
-        const wp = swipeToWorldPlane(swipeStartX, swipeStartY, swipeCurX, swipeCurY);
-        if (wp) executeSlice(wp);
-      }
-    } else {
-      // Quick tap / click without swiping:
-      // - If Auto is off and a cut is poised -> Shatter!
-      // - In Shape/Letter mode -> Carve next step!
-      if (pending && !autoShatter) {
-        triggerShatter();
-      } else if (carvePlan) {
-        executeSlice(null);
-      }
-    }
-  }
-
-  swiping = false;
-  activePointerId = -1;
-  swipeEnteredGlass = false;
-  swipeInGlassDist = 0;
-  swipeDidSlice = false;
-}
-
-canvas.addEventListener('pointerup', endSwipe);
-canvas.addEventListener('pointercancel', () => {
-  for (const fc of flyingCrystals) {
-    fc.swipeEntered = false;
-    fc.swipeDist = 0;
-  }
-  swiping = false;
-  activePointerId = -1;
-  swipeEnteredGlass = false;
-  swipeInGlassDist = 0;
-  swipeDidSlice = false;
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  if (zoomTo <= 1.001 && e.deltaY < 0) { const [x, y] = pick(e.clientX, e.clientY); focus[0] = Math.max(-W / 2, Math.min(W / 2, x - W / 2)); focus[1] = Math.max(0, Math.min(H + Y0, y + Y0)); }
+  zoomTo = Math.max(1, Math.min(7, zoomTo * Math.exp(-e.deltaY * 0.0015)));
+}, { passive: false });
+window.addEventListener('keydown', (e) => {
+  if (e.repeat || e.metaKey || e.ctrlKey) return;
+  if (e.code === 'Space') {
+    e.preventDefault();
+    sound.wake();
+    // space is the swipe; with nothing to break, it slows what is falling
+    if (replay.on) { rpPlay.click(); return; }
+    if (state === 'intact') { if (!shock() && active()) slow = true; }
+    else if (state === 'fallen') { if (active()) slow = true; else reset(); }
+  } else if (e.code === 'KeyR') reset();
+  else if (e.code === 'KeyS') setReplay(!replay.on);
+  else if (e.code === 'KeyT') setTaping(!taping);
+  else if (e.code === 'KeyG') toggleGlass();
+  else if (e.code === 'KeyL') toggleLight();
+  else if (e.code === 'KeyK') toggleStack();
+  else if (e.code === 'Digit1') setTool('bullet');
+  else if (e.code === 'Digit2') setTool('shot');
+  else if (e.code === 'Digit3') setTool('sledge');
+  else if (e.code === 'Escape') setReplay(false);
+  else if (e.code === 'KeyM') toggleSound();
 });
+window.addEventListener('keyup', (e) => { if (e.code === 'Space') slow = false; });
 
-/** Render the tapered katana slash ribbon + minimal studio score callouts + fail pulse on the 2D HUD canvas. */
-function renderSlashTrail(nowMs: number, rawDt: number) {
-  const w = trailCanvas.width;
-  const h = trailCanvas.height;
-  const cssW = Math.max(1, window.innerWidth);
-  const cssH = Math.max(1, window.innerHeight);
-  const dpr = w / cssW;
-  trailCtx.clearRect(0, 0, w, h);
-
-  // Prune old trail points (> 220 ms)
-  const maxAge = 220;
-  while (trailPts.length > 0 && nowMs - trailPts[0].t > maxAge) {
-    trailPts.shift();
-  }
-
-  trailCtx.save();
-  trailCtx.scale(dpr, dpr);
-
-  // Subtle dark obsidian vignette pulse during fail freeze / shake
-  if (failFlash > 0.01) {
-    const grad = trailCtx.createRadialGradient(cssW * 0.5, cssH * 0.5, Math.min(cssW, cssH) * 0.25, cssW * 0.5, cssH * 0.5, Math.max(cssW, cssH) * 0.72);
-    grad.addColorStop(0, 'rgba(20, 20, 24, 0)');
-    grad.addColorStop(1, `rgba(20, 20, 24, ${(0.28 * failFlash).toFixed(3)})`);
-    trailCtx.fillStyle = grad;
-    trailCtx.fillRect(0, 0, cssW, cssH);
-  }
-
-  // Draw tapered katana slash ribbon
-  if (trailPts.length >= 2) {
-    type Pt = (typeof trailPts)[number];
-    const strokes: Pt[][] = [];
-    let cur: Pt[] = [trailPts[0]];
-    for (let i = 1; i < trailPts.length; i++) {
-      if (trailPts[i].t - trailPts[i - 1].t > 90) {
-        if (cur.length >= 2) strokes.push(cur);
-        cur = [trailPts[i]];
-      } else {
-        cur.push(trailPts[i]);
-      }
-    }
-    if (cur.length >= 2) strokes.push(cur);
-
-    const drawRibbon = (pts: Pt[], halfWidthPx: number, fillStyle: CanvasGradient | string) => {
-      const n = pts.length;
-      const leftX = new Float32Array(n);
-      const leftY = new Float32Array(n);
-      const rightX = new Float32Array(n);
-      const rightY = new Float32Array(n);
-
-      for (let i = 0; i < n; i++) {
-        const prev = pts[Math.max(0, i - 1)];
-        const next = pts[Math.min(n - 1, i + 1)];
-        let tx = next.x - prev.x;
-        let ty = next.y - prev.y;
-        const len = Math.hypot(tx, ty) || 1;
-        tx /= len;
-        ty /= len;
-        const nx = -ty;
-        const ny = tx;
-
-        const u = i / (n - 1);
-        const ageLife = Math.max(0, 1 - (nowMs - pts[i].t) / maxAge);
-        const tipPinch = i === n - 1 ? 0 : Math.min(1, (1 - u) * 5.5);
-        const tailTaper = Math.pow(u * ageLife, 1.15);
-        const r = halfWidthPx * tailTaper * tipPinch;
-
-        leftX[i] = pts[i].x + nx * r;
-        leftY[i] = pts[i].y + ny * r;
-        rightX[i] = pts[i].x - nx * r;
-        rightY[i] = pts[i].y - ny * r;
-      }
-
-      trailCtx.beginPath();
-      trailCtx.moveTo(leftX[0], leftY[0]);
-      for (let i = 1; i < n; i++) trailCtx.lineTo(leftX[i], leftY[i]);
-      for (let i = n - 1; i >= 0; i--) trailCtx.lineTo(rightX[i], rightY[i]);
-      trailCtx.closePath();
-      trailCtx.fillStyle = fillStyle;
-      trailCtx.fill();
-    };
-
-    const boost = 1 + slashFlash * 0.65;
-    for (const stroke of strokes) {
-      const first = stroke[0];
-      const last = stroke[stroke.length - 1];
-      const headLife = Math.max(0, 1 - (nowMs - last.t) / maxAge);
-      if (headLife <= 0.01) continue;
-
-      const outerGrad = trailCtx.createLinearGradient(first.x, first.y, last.x, last.y);
-      outerGrad.addColorStop(0, 'rgba(24, 24, 28, 0)');
-      outerGrad.addColorStop(0.55, `rgba(24, 24, 28, ${(0.34 * headLife).toFixed(3)})`);
-      outerGrad.addColorStop(1, `rgba(20, 20, 24, ${(0.72 * headLife).toFixed(3)})`);
-      drawRibbon(stroke, 4.2 * boost, outerGrad);
-
-      const innerGrad = trailCtx.createLinearGradient(first.x, first.y, last.x, last.y);
-      innerGrad.addColorStop(0, 'rgba(255, 255, 255, 0)');
-      innerGrad.addColorStop(0.45, `rgba(255, 255, 255, ${(0.65 * headLife).toFixed(3)})`);
-      innerGrad.addColorStop(1, `rgba(255, 255, 255, ${(0.98 * headLife).toFixed(3)})`);
-      drawRibbon(stroke, 2.0 * boost, innerGrad);
-    }
-  }
-
-  // Draw floating studio score callouts (+10, 3x +30, CUT +15)
-  if (!CLEAN && callouts.length > 0) {
-    trailCtx.textAlign = 'center';
-    trailCtx.textBaseline = 'middle';
-    for (let i = callouts.length - 1; i >= 0; i--) {
-      const c = callouts[i];
-      c.age += rawDt;
-      if (c.age >= c.maxAge) {
-        callouts.splice(i, 1);
-        continue;
-      }
-      const u = c.age / c.maxAge;
-      const alpha = u < 0.14 ? u / 0.14 : Math.max(0, 1 - (u - 0.14) / 0.86);
-      const lift = (1 - Math.pow(1 - u, 2.2)) * (c.emphasis ? 46 : 32);
-      const y = c.y - lift;
-
-      trailCtx.globalAlpha = alpha;
-      trailCtx.lineJoin = 'round';
-      trailCtx.lineWidth = c.emphasis ? 4.5 : 3.5;
-      trailCtx.strokeStyle = 'rgba(244, 243, 240, 0.88)';
-      trailCtx.font = c.emphasis ? '700 22px "IBM Plex Sans", sans-serif' : '700 16px "IBM Plex Sans", sans-serif';
-      trailCtx.strokeText(c.text, c.x, y);
-      trailCtx.fillStyle = c.color;
-      trailCtx.fillText(c.text, c.x, y);
-      if (c.sub) {
-        trailCtx.font = '700 10px "Inter", sans-serif';
-        trailCtx.lineWidth = 3;
-        trailCtx.strokeText(c.sub, c.x, y + 17);
-        trailCtx.fillStyle = c.color;
-        trailCtx.fillText(c.sub, c.x, y + 17);
-      }
-    }
-    trailCtx.globalAlpha = 1;
-  }
-
-  trailCtx.restore();
-}
-
-bannerEl.addEventListener('click', () => {
-  sound.wake();
-  if (gamePhase === 'ready') {
-    startLevel(currentLevel, false);
-  } else {
-    replayFromStart();
-  }
-});
-
-soundBtn.addEventListener('click', () => {
+const soundBtn = document.querySelector<HTMLButtonElement>('#sound')!;
+function toggleSound() {
   sound.wake();
   sound.setMuted(!sound.muted);
-  soundBtn.classList.toggle('muted', sound.muted);
-});
-
-pauseBtn.addEventListener('click', () => {
-  if (gamePhase === 'ready') return;
-  setPaused(!paused);
-});
-
-window.addEventListener('keydown', (e) => {
-  if (e.target instanceof HTMLInputElement) return;
-  if (e.key === 'Shift') { shiftSlow = true; return; }
-  if (e.code === 'Space' || e.code === 'Enter') {
-    if (gamePhase === 'ready') {
-      e.preventDefault();
-      sound.wake();
-      startLevel(currentLevel, false);
-      return;
-    }
-    if (e.code === 'Enter') return;
-    e.preventDefault();
-    if (gamePhase === 'lost') replayFromStart();
-    else if (pending && !autoShatter) triggerShatter();
-    else if (carvePlan) executeSlice(null);
-    else if (tossMode) setPaused(!paused);
-  } else if (e.key === 'p' || e.key === 'P' || e.key === 'Escape') {
-    if (tossMode && !carvePlan && gamePhase !== 'ready') setPaused(!paused);
-  } else if (e.key === '[') {
-    if (tossMode && !carvePlan) startLevel(Math.max(1, currentLevel - 1), false);
-  } else if (e.key === ']') {
-    if (tossMode && !carvePlan) startLevel(Math.min(MAX_LEVEL, currentLevel + 1), false);
-  } else if (e.key === 'r' || e.key === 'R') {
-    resetBlock();
-  } else if (e.key === 'c' || e.key === 'C') {
-    sweepFloor();
-  } else if (e.key === 'm' || e.key === 'M') {
-    sound.wake();
-    sound.setMuted(!sound.muted);
-    soundBtn.classList.toggle('muted', sound.muted);
-  }
-});
-
-window.addEventListener('keyup', (e) => {
-  if (e.key === 'Shift') shiftSlow = false;
-});
-
-function handleResize() {
-  const dpr = Math.min(MAX_DPR, window.devicePixelRatio || 1);
-  const w = Math.floor(window.innerWidth * dpr);
-  const h = Math.floor(window.innerHeight * dpr);
-  gpu.resize(w, h);
-  trailCanvas.width = w;
-  trailCanvas.height = h;
-  updateCamera();
+  soundBtn.classList.toggle('off', sound.muted);
 }
+soundBtn.addEventListener('click', toggleSound);
+document.querySelector<HTMLButtonElement>('#again')!.addEventListener('click', () => { sound.wake(); reset(); });
 
-async function boot() {
-  try {
-    await gpu.init();
-  } catch (err) {
-    fatalEl.hidden = false;
-    fatalEl.textContent = err instanceof Error ? err.message : String(err);
-    return;
+// ---------------------------------------------------------------- frame
+let prev = 0;
+function frame(ms: number) {
+  const dt = Math.min(0.05, (ms - prev) / 1000 || 0.016);
+  prev = ms;
+  now += dt;
+  flash *= Math.exp(-dt / 0.045);
+  recoil *= Math.exp(-dt / 0.09);
+  zoom += (zoomTo - zoom) * Math.min(1, dt * 9);
+  fade += (fadeTo - fade) * Math.min(1, dt * 12);
+  if (resetAt >= 0 && now > resetAt) { resetAt = -1; newPane(); fadeTo = 1; zoomTo = 1; }
+
+  // the bullets of the last frame: what they cut loose is worked out between the frames (`pump`), and then it
+  // goes. Another bullet meanwhile, and it starts again from the panes as they are now
+  if (burst) { burst = false; ready = null; job = loosenSteps(); pump(); }
+  else if (ready && !plan) shock(ready); // (a plan's waits for the click)
+  aim();
+  if (pellets.length) pellet();
+  stepFalls(dt);
+  const airDt = slow && active() ? dt * (V.slow / V.pace) : dt;
+  stepDust(airDt); stepHaze(airDt);
+  renderer.setDust(dPos, dUsed); renderer.setHaze(hBuf, hUsed);
+
+  // how far the sim is, while it runs
+  const running = [...sims.values()].find((b) => !b.done);
+  simBar.hidden = !running || replay.on;
+  if (running) {
+    simFill.style.transform = `scaleX(${Math.min(1, running.frames.length / running.total)})`;
+    // and how many pieces have still to come to rest before it is done
+    const label = `${running.left} ${running.left === 1 ? 'piece' : 'pieces'} still moving`;
+    if (label !== simLabel) simText.textContent = simLabel = label;
   }
 
-  handleResize();
-  window.addEventListener('resize', handleResize);
-
-  const initLayout = getTossStageLayout();
-  camEye = tossMode ? [0, initLayout.eyeY, initLayout.eyeZ] : ([...PEDESTAL_CAM_EYE] as Vec3);
-  camTarget = tossMode ? [0, initLayout.targetY, 0] : ([...PEDESTAL_CAM_TARGET] as Vec3);
-  updateCamera();
-  if (carveId !== 'free') {
-    selectCarveMode(carveId);
-  } else if (tossMode) {
-    if (qs.has('clean')) {
-      startLevel(currentLevel, false);
-    } else {
-      gamePhase = 'ready';
-      blockParts = [];
-      gpu.setMainBlocks([]);
-      setupReadyBackdrop();
-      syncIntroMusic(2.0);
-      showPlayBanner();
-    }
-    updateLivePreview();
-    updateActionUI();
-  } else {
-    uploadMainBlocks();
-    updateLivePreview();
-    updateActionUI();
-  }
-
-  (window as unknown as Record<string, unknown>).shatter = {
-    slice: (x0: number, y0: number, x1: number, y1: number) => {
-      if (tossMode && !carvePlan) {
-        const now = performance.now();
-        let count = 0;
-        for (const fc of [...flyingCrystals]) {
-          if (sliceFlyingCrystal(fc, x0, y0, x1, y1, now)) count++;
-        }
-        return count > 0;
-      }
-      const wp = swipeToWorldPlane(x0, y0, x1, y1);
-      return wp ? executeSlice(wp) : false;
-    },
-    carve: () => executeSlice(null),
-    shatter: triggerShatter,
-    reset: resetBlock,
-    sweep: sweepFloor,
-    setLevel: (lv: number) => {
-      heroCamera = null;
-      startLevel(lv, false);
-    },
-    heroGem: (gemId = 5, variant = 1, size = 0.64, rotY = 0.48, rotX = 0.34, rotZ = -0.22) => {
-      flyingCrystals.length = 0;
-      backdropGems.length = 0;
-      attractGems.length = 0;
-      fallingChunks.length = 0;
-      blockParts = [];
-      gpu.setMainBlocks([]);
-      gpu.clearAllCutSlots();
-      gpu.clearShards();
-      gamePhase = 'ready';
-      paused = true;
-      hideBanner();
-      const poly = makeCrystalPoly(size, variant);
-      const pos: Vec3 = [0, 0.56, 0.14];
-      const quat = qNorm(
-        qMul(
-          qFromAxisAngle([0, 1, 0], rotY),
-          qMul(qFromAxisAngle([1, 0, 0], rotX), qFromAxisAngle([0, 0, 1], rotZ)),
-        ),
-      );
-      gpu.setCutSlot(
-        0,
-        {
-          verts: triangulatePoly(poly),
-          planes: polyPlanes(poly),
-          crackVerts: new Float32Array(0),
-          surfaceCrackVerts: new Float32Array(0),
-        },
-        pos,
-        quat,
-        gemId,
-      );
-      heroCamera = { eye: [0, 0.72, 1.98], target: [0, 0.42, 0] };
-      camEye = [...heroCamera.eye] as Vec3;
-      camTarget = [...heroCamera.target] as Vec3;
-      updateCamera();
-      updateActionUI();
-    },
-    toss: () => startLevel(currentLevel, false),
-    setToss: setTossMode,
-    getGameState: () => ({
-      level: currentLevel,
-      phase: gamePhase,
-      score,
-      bestScore,
-      flyingCount: flyingCrystals.length,
-      stageHalfW: getTossStageLayout().stageHalfW,
-    }),
-    getBlockScreenPos: () => {
-      if (tossMode && !carvePlan && flyingCrystals.length > 0) {
-        const fc = flyingCrystals[0];
-        return { ...projectToScreen(fc.pos), state: gamePhase, worldPos: [...fc.pos], score, count: flyingCrystals.length };
-      }
-      return { ...projectToScreen(blockPos), state: gamePhase, worldPos: [...blockPos], score, count: flyingCrystals.length };
-    },
-    getFlyingScreenPos: () => flyingCrystals.map((fc) => ({
-      id: fc.id,
-      poisoned: fc.poisoned,
-      slices: fc.slices,
-      ...projectToScreen(fc.pos),
-      worldPos: [...fc.pos],
-    })),
-    setCarve: selectCarveMode,
-    setSym: (on: boolean) => {
-      freeSym = on;
-    },
-    setCrackle: (on: boolean) => {
-      crackleOn = on;
-      if (!crackleOn && pending && autoShatter) triggerShatter();
-    },
-    setAuto: (on: boolean) => {
-      autoShatter = on;
-    },
-    setPalette: (i: number) => {
-      paletteIdx = ((i % PALETTES.length) + PALETTES.length) % PALETTES.length;
-    },
-    setPaused,
-    cfg,
-  };
-
-  let lastTs = performance.now();
-
-  function frame(ts: number) {
-    requestAnimationFrame(frame);
-    const rawDt = Math.min(0.05, Math.max(0.001, (ts - lastTs) * 0.001));
-    lastTs = ts;
-    const activeDt = paused ? 0 : rawDt;
-    const time = ts * 0.001;
-    const rate = slowMode || shiftSlow ? 0.22 : 1.0;
-    const isFrozen = paused || (tossMode && !carvePlan && gamePhase === 'failing');
-    const simDt = isFrozen ? 0 : rawDt * rate;
-
-    slashFlash *= Math.exp(-activeDt * 11.0);
-    failFlash *= Math.exp(-activeDt * 3.8);
-    if (hitStopTimer > 0) hitStopTimer = Math.max(0, hitStopTimer - activeDt);
-    if (!paused && strokeMultiCount > 0 && ts - strokeLastHitAt > 135) {
-      flushStrokeCombo(ts);
-    }
-    const flightDt = simDt * (hitStopTimer > 0 ? 0.18 : 1.0);
-
-    // Smooth camera transition + responsive portrait mobile zoom + dramatic fail screen shake!
-    const { eyeZ, eyeY, targetY } = getTossStageLayout();
-    const goalEye: Vec3 = heroCamera ? heroCamera.eye : tossMode && !carvePlan ? [0, eyeY, eyeZ] : PEDESTAL_CAM_EYE;
-    const goalTarget: Vec3 = heroCamera ? heroCamera.target : tossMode && !carvePlan ? [0, targetY, 0] : PEDESTAL_CAM_TARGET;
-    const camLerp = 1 - Math.exp(-rawDt * 6.5);
-    camEye = [
-      camEye[0] + (goalEye[0] - camEye[0]) * camLerp,
-      camEye[1] + (goalEye[1] - camEye[1]) * camLerp,
-      camEye[2] + (goalEye[2] - camEye[2]) * camLerp,
-    ];
-    camTarget = [
-      camTarget[0] + (goalTarget[0] - camTarget[0]) * camLerp,
-      camTarget[1] + (goalTarget[1] - camTarget[1]) * camLerp,
-      camTarget[2] + (goalTarget[2] - camTarget[2]) * camLerp,
-    ];
-
-    let shakeX = 0;
-    let shakeY = 0;
-    if (shakeTimer > 0) {
-      shakeTimer = Math.max(0, shakeTimer - activeDt);
-      const env = Math.min(1, shakeTimer / 0.45);
-      const amp = shakeAmp * env * env;
-      shakeX = (Math.sin(time * 88.0) * 0.65 + Math.cos(time * 137.0) * 0.35) * amp;
-      shakeY = (Math.cos(time * 96.0) * 0.65 + Math.sin(time * 149.0) * 0.35) * amp;
-    }
-    const baseEye = camEye;
-    const baseTgt = camTarget;
-    camEye = [baseEye[0] + shakeX, baseEye[1] + shakeY, baseEye[2]];
-    camTarget = [baseTgt[0] + shakeX * 0.55, baseTgt[1] + shakeY * 0.55, baseTgt[2]];
-    updateCamera();
-    camEye = baseEye;
-    camTarget = baseTgt;
-
-    // 1. 1,000-Level Diamond Cutter Game vs. Stationary studio pedestal
-    if (tossMode && !carvePlan) {
-      stepMusicDirector(rawDt);
-      if (paused) {
-        // Simulation frozen cleanly while paused
-      } else if (gamePhase === 'ready' && backdropGems.length > 0) {
-        // Gently levitate & tumble the crystal showcase backdrop behind the frosted PLAY card!
-        const { eyeZ, liftY, stageHalfW, portraitFactor } = getTossStageLayout();
-        for (const bg of backdropGems) {
-          bg.quat = stepQuat(bg.quat, bg.angVel, rawDt);
-          const zScale = Math.max(0.75, (eyeZ - bg.z) / eyeZ);
-          const pos: Vec3 = [
-            bg.laneX * stageHalfW * zScale + Math.cos(time * bg.bobSpeed * 0.65 + bg.phase) * 0.028,
-            bg.baseY + liftY + portraitFactor * bg.portraitYOffset + Math.sin(time * bg.bobSpeed + bg.phase) * bg.bobAmp,
-            bg.z,
-          ];
-          gpu.updateCutSlotPose(bg.slotIdx, pos, bg.quat);
-        }
-      } else if (gamePhase === 'failing') {
-        // ALL PAUSES while SCREEN SHAKES -> then ALL EXPLODES!
-        failFreezeTimer -= activeDt;
-        if (failFreezeTimer <= 0) {
-          explodeEverythingNow();
-        }
-      } else if (gamePhase === 'playing') {
-        levelTime += simDt;
-
-        // Subtle warning cue ~0.24s BEFORE a Poisoned Black Diamond launches from below!
-        while (nextWarnIdx < levelPlan.throws.length && levelTime >= levelPlan.throws[nextWarnIdx].time - 0.24) {
-          const wth = levelPlan.throws[nextWarnIdx];
-          if (wth.poisoned) {
-            sound.blackWarning(Math.max(-0.85, Math.min(0.85, wth.lane * 0.78)));
-          }
-          nextWarnIdx++;
-        }
-
-        // Sharp metallic latch-release cue ~0.18s BEFORE each colored gem launches!
-        while (nextPopIdx < levelPlan.throws.length && levelTime >= levelPlan.throws[nextPopIdx].time - 0.18) {
-          const pth = levelPlan.throws[nextPopIdx];
-          if (!pth.poisoned) {
-            sound.gemPop(Math.max(-0.85, Math.min(0.85, pth.lane * 0.78)));
-          }
-          nextPopIdx++;
-        }
-
-        // Spawn deterministic pre-planned throws right on schedule!
-        while (nextThrowIdx < levelPlan.throws.length && levelTime >= levelPlan.throws[nextThrowIdx].time) {
-          spawnScheduledThrow(levelPlan.throws[nextThrowIdx]);
-          nextThrowIdx++;
-        }
-
-        // Advance all live flying crystals along their below-up ballistic arcs
-        const heldBladeActive = swiping && !paused && ts - lastPointerMoveAt >= 55;
-        for (let i = flyingCrystals.length - 1; i >= 0; i--) {
-          const fc = flyingCrystals[i];
-          const prevPos: Vec3 = [fc.pos[0], fc.pos[1], fc.pos[2]];
-          fc.vel[1] -= fc.gravity * flightDt;
-          fc.pos = add3(fc.pos, scale3(fc.vel, flightDt));
-          fc.vel[2] *= Math.exp(-flightDt * 2.8);
-          fc.quat = stepQuat(fc.quat, fc.angVel, flightDt);
-
-          // Held-blade self-slicing: if the pointer is held still and a gem falls/rises across it, the gem slices itself!
-          if (heldBladeActive && gamePhase === 'playing' && ts - fc.lastSlicedAt >= 170) {
-            const hitHeld = rayHitsPolyAt(swipeCurX, swipeCurY, fc.poly, fc.pos, fc.quat);
-            if (hitHeld) {
-              if (fc.poisoned) {
-                sliceFlyingCrystal(fc, swipeCurX, swipeCurY - 40, swipeCurX, swipeCurY + 40, ts);
-                break;
-              }
-              const spPrev = projectToScreen(prevPos);
-              const spNow = projectToScreen(fc.pos);
-              const gemStep = Math.hypot(spNow.x - spPrev.x, spNow.y - spPrev.y);
-              if (!fc.swipeEntered) {
-                fc.swipeEntered = true;
-                fc.enterX = swipeCurX;
-                fc.enterY = swipeCurY;
-                fc.swipeDist = 0;
-              }
-              fc.swipeDist += Math.max(2.5, gemStep);
-              if (fc.swipeDist >= 22) {
-                const spAhead = projectToScreen(add3(fc.pos, scale3(fc.vel, 0.08)));
-                let vx = spAhead.x - spNow.x;
-                let vy = spAhead.y - spNow.y;
-                const vl = Math.hypot(vx, vy);
-                if (vl > 1) {
-                  vx /= vl;
-                  vy /= vl;
-                } else {
-                  vx = 0;
-                  vy = 1;
-                }
-                sliceFlyingCrystal(
-                  fc,
-                  swipeCurX - vx * 55,
-                  swipeCurY - vy * 55,
-                  swipeCurX + vx * 55,
-                  swipeCurY + vy * 55,
-                  ts,
-                );
-                fc.swipeEntered = false;
-                fc.swipeDist = 0;
-                if (!flyingCrystals.includes(fc)) continue;
-              }
-            } else if (fc.swipeEntered && fc.swipeDist >= 10) {
-              const spNow = projectToScreen(fc.pos);
-              const spAhead = projectToScreen(add3(fc.pos, scale3(fc.vel, 0.08)));
-              let vx = spAhead.x - spNow.x;
-              let vy = spAhead.y - spNow.y;
-              const vl = Math.hypot(vx, vy);
-              if (vl > 1) {
-                vx /= vl;
-                vy /= vl;
-              } else {
-                vx = 0;
-                vy = 1;
-              }
-              sliceFlyingCrystal(
-                fc,
-                swipeCurX - vx * 55,
-                swipeCurY - vy * 55,
-                swipeCurX + vx * 55,
-                swipeCurY + vy * 55,
-                ts,
-              );
-              fc.swipeEntered = false;
-              fc.swipeDist = 0;
-              if (!flyingCrystals.includes(fc)) continue;
-            }
-          }
-
-          // Check exiting off the bottom edge OR cleanly past a side edge on descent!
-          const zDist = Math.max(1.0, camEye[2] - fc.pos[2]);
-          const visHalfH = zDist * Math.tan(CAM_FOV * 0.5);
-          const visHalfW = visHalfH * (window.innerWidth / Math.max(1, window.innerHeight));
-          const despawnY = Math.min(-0.48, camTarget[1] - visHalfH - 0.28);
-          const offSideX = fc.pos[0] * fc.vel[0] > 0 && Math.abs(fc.pos[0]) > visHalfW + 0.28;
-          if (fc.vel[1] < 0 && (fc.pos[1] < despawnY || offSideX)) {
-            gpu.clearCutSlot(fc.slotIdx);
-            flyingCrystals.splice(i, 1);
-
-            // Missed a clear crystal without hitting it -> LOSE (same pause / shake / explode-all effect)!
-            if (!fc.poisoned && fc.slices === 0) {
-              triggerGameFail('Missed a crystal');
-              break;
-            }
-          }
-        }
-
-        // Smooth depth-layer separation: if two gems share an XY trajectory, slip them slightly apart in Z while staying in the tight foreground band!
-        if (gamePhase === 'playing' && flyingCrystals.length > 1) {
-          const sepBlend = 1 - Math.exp(-flightDt * 16);
-          for (let i = 0; i < flyingCrystals.length; i++) {
-            for (let j = i + 1; j < flyingCrystals.length; j++) {
-              const a = flyingCrystals[i];
-              const b = flyingCrystals[j];
-              const dXY = Math.hypot(a.pos[0] - b.pos[0], a.pos[1] - b.pos[1]);
-              if (dXY < 0.44) {
-                const prox = Math.min(1, (0.44 - dXY) / 0.16);
-                const needZ = 0.32 * prox;
-                const dz = a.pos[2] - b.pos[2];
-                if (Math.abs(dz) < needZ) {
-                  // Newer (higher id) or already-deeper gem slips slightly behind (-Z), clamped tightly so nothing drifts far back
-                  const bBehind = Math.abs(dz) > 0.02 ? b.pos[2] < a.pos[2] : b.id > a.id;
-                  const back = bBehind ? b : a;
-                  const front = bBehind ? a : b;
-                  const deficit = needZ - (front.pos[2] - back.pos[2]);
-                  if (deficit > 0) {
-                    back.pos[2] = Math.max(-0.18, back.pos[2] - deficit * 0.62 * sepBlend);
-                    front.pos[2] = Math.min(0.42, front.pos[2] + deficit * 0.38 * sepBlend);
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        for (const fc of flyingCrystals) {
-          gpu.updateCutSlotPose(fc.slotIdx, fc.pos, fc.quat);
-        }
-
-        // Level Clear check: all throws launched, all flying crystals resolved, and all falling halves broken onto the floor!
-        if (
-          gamePhase === 'playing' &&
-          nextThrowIdx >= levelPlan.throws.length &&
-          flyingCrystals.length === 0 &&
-          fallingChunks.length === 0 &&
-          fallingBakes.size === 0
-        ) {
-          gamePhase = 'cleared';
-          clearStage = 'pause';
-          clearStageElapsed = 0;
-          clearWaitTimer = 0.28; // brief beat -> increment LEVEL + chime -> launch next level!
-          updateActionUI();
-        }
-      } else if (gamePhase === 'cleared') {
-        clearStageElapsed += activeDt;
-        if (clearStage === 'pause') {
-          if (clearStageElapsed >= clearWaitTimer) {
-            clearStage = 'levelup';
-            clearStageElapsed = 0;
-            currentLevel = currentLevel < MAX_LEVEL ? currentLevel + 1 : 1;
-            updateHudUI();
-            hudLevelEl.classList.remove('level-bump');
-            void hudLevelEl.offsetWidth;
-            hudLevelEl.classList.add('level-bump');
-            sound.levelClear(isMusicMilestoneLevel(currentLevel));
-            syncLevelMusic(currentLevel, 2.8);
-          }
-        } else if (clearStage === 'levelup') {
-          if (clearStageElapsed >= 0.42) {
-            startLevel(currentLevel, currentLevel === 1);
-          }
-        }
-      } else if (gamePhase === 'lost') {
-        // Meditative Replay attract mode: cool-mineral crystals drift slowly down from above behind the frosted card
-        // and gently break onto the endlessly gliding studio floor!
-        attractSpawnTimer -= activeDt;
-        if (attractSpawnTimer <= 0) {
-          spawnAttractGem();
-          attractSpawnTimer = IS_MOBILE ? 1.15 : 0.82;
-        }
-        for (let ai = attractGems.length - 1; ai >= 0; ai--) {
-          const ag = attractGems[ai];
-          ag.pos[1] += ag.vy * activeDt;
-          ag.pos[0] = ag.baseX + Math.sin(time * ag.swaySpeed + ag.phase) * ag.swayAmp;
-          ag.quat = stepQuat(ag.quat, ag.angVel, activeDt);
-          const minY = getPolyMinWorldY(ag.poly, ag.pos, ag.quat);
-          if (minY <= 0.015) {
-            ag.pos[1] += 0.015 - minY;
-            gpu.clearCutSlot(ag.slotIdx);
-            attractGems.splice(ai, 1);
-            explodePolyMidAir(
-              ag.poly,
-              ag.pos,
-              ag.quat,
-              [0, -0.35, 0],
-              ag.gemId,
-              IS_MOBILE ? 10 : 16,
-              0.24,
-              true,
-            );
-          } else {
-            gpu.updateCutSlotPose(ag.slotIdx, ag.pos, ag.quat);
-          }
-        }
-      }
-    } else if (!swiping) {
-      blockPos = [...PEDESTAL_CENTER] as Vec3;
-      const breathQ = qNorm(
-        qMul(
-          qFromAxisAngle([0, 1, 0], Math.sin(time * 0.45) * 0.045),
-          qFromAxisAngle([1, 0, 0], Math.cos(time * 0.35) * 0.022),
-        ),
-      );
-      const follow = 1 - Math.exp(-rawDt * 7.5);
-      mouseQuat = qSlerp(mouseQuat, targetMouseQuat, follow);
-      blockQuat = qNorm(qMul(mouseQuat, qMul(breathQ, baseQuat)));
-    }
-
-    updateLivePreview();
-    updateActionUI();
-
-    const glide = carvePlan ? 1 - Math.exp(-rawDt * 10.5) : 1.0;
-    displayPlane1N = norm3([
-      displayPlane1N[0] + (activePlane1N[0] - displayPlane1N[0]) * glide,
-      displayPlane1N[1] + (activePlane1N[1] - displayPlane1N[1]) * glide,
-      displayPlane1N[2] + (activePlane1N[2] - displayPlane1N[2]) * glide,
-    ]);
-    displayPlane1R += (activePlane1R - displayPlane1R) * glide;
-    if (activePlane2N) {
-      if (!displayPlane2N) {
-        displayPlane2N = [...activePlane2N] as Vec3;
-        displayPlane2R = activePlane2R;
-      } else {
-        displayPlane2N = norm3([
-          displayPlane2N[0] + (activePlane2N[0] - displayPlane2N[0]) * glide,
-          displayPlane2N[1] + (activePlane2N[1] - displayPlane2N[1]) * glide,
-          displayPlane2N[2] + (activePlane2N[2] - displayPlane2N[2]) * glide,
-        ]);
-        displayPlane2R += (activePlane2R - displayPlane2R) * glide;
-      }
-    } else {
-      displayPlane2N = null;
-      displayPlane2R = -1;
-    }
-
-    // Advance independent falling crystal chunks -> explode ONLY when each chunk hits the ground!
-    for (let i = fallingChunks.length - 1; i >= 0; i--) {
-      const ch = fallingChunks[i];
-      if (ch.detonated) {
-        fallingChunks.splice(i, 1);
-        continue;
-      }
-
-      if (!ch.hitGroundWaiting) {
-        ch.worldVel[1] -= CHUNK_GRAVITY * simDt;
-        ch.worldPos = add3(ch.worldPos, scale3(ch.worldVel, simDt));
-        // Before the floor-impact bake locks in, gently guide any deeper-lane chunk toward the consistent foreground landing band (z ~ +0.16)
-        if (!ch.bakeStarted && tossMode && !carvePlan) {
-          const targetZ = Math.max(0.08, Math.min(0.28, ch.worldPos[2]));
-          ch.worldPos[2] += (targetZ - ch.worldPos[2]) * Math.min(1, simDt * 3.0);
-        }
-        ch.quat = stepQuat(ch.quat, ch.angVel, simDt);
-        const minY = getPolyMinWorldY(ch.cutPoly, ch.worldPos, ch.quat);
-
-        // Pre-bake Rapier floor-impact shatter ~0.22s before touchdown so impact explosion is instantaneous!
-        if (!ch.bakeStarted && ch.worldVel[1] < -0.1 && minY < 0.56) {
-          const vy = -ch.worldVel[1];
-          const disc = vy * vy + 2 * CHUNK_GRAVITY * Math.max(0, minY - 0.015);
-          const dtHit = Math.max(0, Math.min(0.28, (-vy + Math.sqrt(disc)) / CHUNK_GRAVITY));
-          startFallingChunkBake(ch, dtHit);
-        }
-
-        if (minY <= 0.015 && ch.worldVel[1] <= 0.05) {
-          ch.worldPos[1] += 0.015 - minY;
-          ch.hitGroundWaiting = true;
-          gpu.updateCutSlotPose(ch.slotIdx, ch.worldPos, ch.quat);
-          if (!ch.bakeStarted) {
-            startFallingChunkBake(ch, 0);
-          }
-          if (ch.bakedResp) {
-            detonateFallingChunk(ch);
-            continue;
-          }
-        } else {
-          gpu.updateCutSlotPose(ch.slotIdx, ch.worldPos, ch.quat);
-        }
-      } else if (ch.bakedResp) {
-        detonateFallingChunk(ch);
-      }
-    }
-
-    // Advance Stage 1: manual / legacy cracking severed chunk(s) (used when Auto is OFF)
-    let crackTime = 0;
-    let cutOffsets: Vec3[] = [];
-    let cutQuat: Quat = blockQuat;
-    const activeCutVis = pending ?? bakingCutVisual;
-    if (activeCutVis) {
-      activeCutVis.crackElapsed += rawDt;
-      const timeScale = 0.36 / Math.max(0.08, activeCutVis.crackDur);
-      crackTime = crackleOn && pending ? pending.crackElapsed * timeScale : 0;
-      const pFrac = Math.min(1, activeCutVis.crackElapsed / Math.max(0.05, activeCutVis.crackDur));
-
-      if (activeCutVis.ballistic) {
-        activeCutVis.cutQuat = stepQuat(activeCutVis.cutQuat, activeCutVis.cutAngVel, flightDt);
-        cutQuat = activeCutVis.cutQuat;
-        cutOffsets = activeCutVis.chunks.map((ch, idx) => {
-          ch.worldVel[1] -= TOSS_GRAVITY * flightDt;
-          ch.worldPos = add3(ch.worldPos, scale3(ch.worldVel, flightDt));
-          gpu.updateCutSlotPose(idx, ch.worldPos, cutQuat);
-          return sub3(ch.worldPos, blockPos);
-        });
-      } else {
-        cutQuat = blockQuat;
-        const drift = 0.003 + 0.009 * (1 - Math.pow(1 - pFrac, 2.4));
-        cutOffsets = activeCutVis.chunks.map((ch, idx) => {
-          const off = scale3(norm3(qRotate(blockQuat, ch.localPushDir)), drift);
-          gpu.updateCutSlotPose(idx, add3(blockPos, off), cutQuat);
-          return off;
-        });
-      }
-
-      if (pending && autoShatter && pFrac >= 1) {
-        bakingCutVisual = pending;
-        triggerShatter();
-      }
-    }
-
-    // Advance continuous gliding studio floor (shards recede smoothly into LOD Stage 1 -> horizon dissolve -> VRAM cleanup!)
-    const floorScrolling = tossMode && !carvePlan && cfg.floorScrollDir !== 0;
-    const levelClearBoost = gamePhase === 'cleared' ? 1.35 : 1.0;
-    const floorScrollVelZ = floorScrolling ? cfg.floorScrollDir * cfg.floorScrollSpeed * levelClearBoost : 0;
-    const floorDz = floorScrollVelZ * simDt;
-    if (Math.abs(floorDz) > 1e-7) {
-      const allEmpty = gpu.scrollFloorShards(nextShardId, floorDz, -4.6, camEye[2] + 0.30);
-      if (allEmpty && scatters.length === 0 && fallingBakes.size === 0 && inFlightBakes.size === 0) {
-        nextShardId = 0;
-      }
-      for (let oi = floorObstacles.length - 1; oi >= 0; oi--) {
-        floorObstacles[oi].pos[2] += floorDz;
-        if (floorObstacles[oi].pos[2] < -3.2 || floorObstacles[oi].pos[2] > camEye[2] + 0.25) {
-          floorObstacles.splice(oi, 1);
-        }
-      }
-    }
-
-    // Advance Stage 2 (Rapier baked scatter playback + secondary floor breaks + rate-limited audio clinks!)
-    let posesDirty = false;
-    let frameClinks = 0;
-    const maxFrameClinks = IS_MOBILE ? 3 : 7;
-    for (let si = scatters.length - 1; si >= 0; si--) {
-      const sc = scatters[si];
-      if (sc.settled) continue;
-      sc.elapsed += simDt;
-      sc.scrollZ += floorDz;
-      const exactFrame = sc.elapsed * sc.fps;
-      const f0 = Math.min(sc.numFrames - 1, Math.floor(exactFrame));
-      const f1 = Math.min(sc.numFrames - 1, f0 + 1);
-      const frac = Math.max(0, Math.min(1, exactFrame - f0));
-
-      const stride = sc.numShards * 7;
-      for (let i = 0; i < sc.numShards; i++) {
-        const o0 = f0 * stride + i * 7;
-        const o1 = f1 * stride + i * 7;
-        const py0 = sc.frames[o0 + 1];
-        const py1 = sc.frames[o1 + 1];
-        if (py0 < -100) {
-          gpu.setShardPose(sc.baseShardId + i, [0, -999, 0], [0, 0, 0, 1], false);
-          continue;
-        }
-        if (py1 < -100) {
-          gpu.setShardPose(
-            sc.baseShardId + i,
-            [sc.frames[o0], py0, sc.frames[o0 + 2] + sc.scrollZ],
-            [sc.frames[o0 + 3], sc.frames[o0 + 4], sc.frames[o0 + 5], sc.frames[o0 + 6]],
-            true,
-            sc.gemId,
-          );
-          continue;
-        }
-        const px = sc.frames[o0] + (sc.frames[o1] - sc.frames[o0]) * frac;
-        const py = py0 + (py1 - py0) * frac;
-        const pz = sc.frames[o0 + 2] + (sc.frames[o1 + 2] - sc.frames[o0 + 2]) * frac + sc.scrollZ;
-        const q = qSlerp(
-          [sc.frames[o0 + 3], sc.frames[o0 + 4], sc.frames[o0 + 5], sc.frames[o0 + 6]],
-          [sc.frames[o1 + 3], sc.frames[o1 + 4], sc.frames[o1 + 5], sc.frames[o1 + 6]],
-          frac,
-        );
-        gpu.setShardPose(sc.baseShardId + i, [px, py, pz], q, true, sc.gemId);
-      }
-      posesDirty = true;
-
-      while (sc.nextContact < sc.contacts.length) {
-        const cFrame = sc.contacts[sc.nextContact];
-        if (cFrame > exactFrame) break;
-        const cx = sc.contacts[sc.nextContact + 1];
-        const cy = sc.contacts[sc.nextContact + 2];
-        const cz = sc.contacts[sc.nextContact + 3] + sc.scrollZ;
-        const cSize = sc.contacts[sc.nextContact + 4];
-        const cStrength = sc.contacts[sc.nextContact + 5];
-        const cKind = sc.contacts[sc.nextContact + 6];
-        sc.nextContact += 7;
-
-        const pan = Math.max(-1, Math.min(1, cx * 0.75));
-        if (cKind === 2) {
-          if (!sc.silent && frameClinks < maxFrameClinks) {
-            sound.miniShatter(pan, rate);
-            frameClinks++;
-          }
-          burstSplinters(
-            [[cx, Math.max(0.015, cy), cz]],
-            [[(rng() - 0.5) * 0.35, -0.22 + rng() * 0.44, (rng() - 0.5) * 0.35]],
-            [0, 1.15, 0],
-            sc.silent ? 16 : 56,
-            1.55,
-            0.0020,
-            0.008,
-            sc.gemId,
-          );
-        } else {
-          if (!sc.silent && frameClinks < maxFrameClinks) {
-            sound.clink(cSize, cStrength, cKind, pan, rate);
-            frameClinks++;
-          }
-          if (cKind === 0 && cStrength > 1.8) {
-            burstSplinters(
-              [[cx, Math.max(0.01, cy), cz]],
-              [[(rng() - 0.5) * 0.3, -0.15 + rng() * 0.35, (rng() - 0.5) * 0.3]],
-              [0, 0.55 * Math.min(3, cStrength * 0.4), 0],
-              Math.min(18, Math.round(cStrength * 3.5)),
-              0.9,
-              0.0022,
-              0.007,
-              sc.gemId,
-            );
-          }
-        }
-      }
-
-      if (f0 >= sc.numFrames - 1) {
-        sc.settled = true;
-        const lastBase = (sc.numFrames - 1) * stride;
-        for (let i = 0; i < sc.numShards; i++) {
-          const o = lastBase + i * 7;
-          const py = sc.frames[o + 1];
-          const pz = sc.frames[o + 2] + sc.scrollZ;
-          if (py > -0.5 && py < 0.8 && pz > -4.4 && pz < camEye[2] + 0.2) {
-            floorObstacles.push({
-              hullVerts: sc.shards[i].hullVerts,
-              pos: [sc.frames[o], py, pz],
-              quat: [sc.frames[o + 3], sc.frames[o + 4], sc.frames[o + 5], sc.frames[o + 6]],
-            });
-          }
-        }
-        // Cap floorObstacles and immediately release settled animation buffers so RAM never leaks!
-        if (floorObstacles.length > MAX_FLOOR_OBSTACLES) {
-          floorObstacles.splice(0, floorObstacles.length - MAX_FLOOR_OBSTACLES);
-        }
-        sc.frames = EMPTY_F32;
-        sc.contacts = EMPTY_F32;
-        sc.shards = [];
-        scatters.splice(si, 1);
-      }
-    }
-    if (posesDirty) {
-      gpu.flushShardPoses(nextShardId);
-    }
-
-    gpu.render({
-      viewProj,
-      invViewProj,
-      camPos: camEye,
-      time,
-      dt: simDt,
-      lightDir: LIGHT_DIR,
-      causticStrength: cfg.causticStrength,
-      blockCenter: tossMode && !carvePlan ? [0, -5, 0] : blockPos,
-      blockQuat,
-      halfSize: carvePlan ? HALF_SIZE : CRYSTAL_HALF_SIZE,
-      ior: cfg.ior,
-      dispersion: cfg.dispersion,
-      palette: PALETTES[paletteIdx],
-      crackProgress: crackTime,
-      planeHover: swiping ? 1.0 : 0.0,
-      cutRadius: displayPlane1R,
-      cutPlaneN: displayPlane1N,
-      cutPlane2N: showCutLine ? displayPlane2N : null,
-      cutRadius2: displayPlane2R,
-      cutOffsets,
-      cutQuat,
-      hasCutPiece: !!(pending || bakingCutVisual || fallingChunks.length > 0 || flyingCrystals.length > 0 || backdropGems.length > 0 || attractGems.length > 0),
-      planeAlpha: showCutLine ? 1.0 : 0.0,
-      canCut,
-      exposure: cfg.exposure,
-      floorScrollVelZ,
-    });
-
-    renderSlashTrail(ts, rawDt);
-  }
-
+  updateCamera(now, dt);
+  for (const [x, y, w, h] of maskDirty) renderer.setMaskPart(x, y, w, h, mctx.getImageData(x, y, w, h).data);
+  maskDirty.length = 0;
+  renderer.draw(cam.view, cam.proj, cam.eye, now, now, flash, fade, dUsed, hUsed);
   requestAnimationFrame(frame);
 }
 
-boot();
+window.addEventListener('resize', resize);
+newPane();
+applyLook();
+settled = true;
+resize();
+requestAnimationFrame(frame);
+
+// for the console, and for whoever films it
+Object.assign(window, {
+  shatter: {
+    /** a bullet through a point of the front pane, 0…1 across and up */
+    shoot: (u: number, v: number) => { const p = toPage(u * W, v * H); shoot(p[0], p[1]); },
+    /** the mouse at rest on that point, as if it had been for a while; and how far the shot from there is worked out */
+    aim: (u: number, v: number) => { const p = toPage(u * W, v * H); voidPlan(); Object.assign(rest, { x: p[0], y: p[1], since: -1e9, on: true, stale: 0 }); },
+    get planned() { return !plan ? 'none' : ready ? 'ready' : plan.laid && !job ? 'nothing' : 'working'; },
+    reset,
+    /** the three targets, each 0…1 across and up, and its radius in metres */
+    get targets() { const t = renderer.targets; return [0, 3, 6].map((k) => [t[k] / W, t[k + 1] / H, t[k + 2]]); },
+    get size() { return [W, H]; },
+    shock,
+    replay: (on = true) => setReplay(on),
+    get replayAt() { return replay.t; }, set replayAt(t: number) { replay.t = t; replay.playing = false; },
+    seek: (t: number) => { held = t; },
+    get state() { return state; },
+    get tool() { return tool; }, set tool(t: Tool) { setTool(t); },
+    /** slow motion, as a held press gives it, but at once: for a film of a burst */
+    get slow() { return slow; }, set slow(on: boolean) { slow = on; },
+    get info() {
+      const b = falls[falls.length - 1]?.sim;
+      return { state, shots, panes: layers.map((l) => (l.standing ? l.pane.impacts.length : -1)), falls: falls.length, active: falls.filter((f) => !f.over).length, shards: b?.count, frames: b?.frames.length, simDone: b?.done, contacts: (b?.contacts.length ?? 0) / CONTACT };
+    },
+    /** the contacts of the latest sim, for a look: [frame, x, y, z, size, strength, kind] each */
+    get contacts() {
+      const c = falls[falls.length - 1]?.sim.contacts ?? [];
+      const out: number[][] = [];
+      for (let i = 0; i < c.length; i += CONTACT) out.push(c.slice(i, i + CONTACT));
+      return out;
+    },
+  },
+});
